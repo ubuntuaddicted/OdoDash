@@ -155,5 +155,5 @@ jobs:
           if [ "${{ steps.merge.outputs.conflicts }}" = "true" ] || [ "${{ steps.tests.outputs.status }}" != "0" ]; then
             DRAFT=(--draft)
           fi
-          gh pr create --base "$TARGET_BRANCH" --head "${{ steps.fetch.outputs.branch }}" \
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$TARGET_BRANCH" --head "${{ steps.fetch.outputs.branch }}" \
             --title "$TITLE" --body-file body.md "${DRAFT[@]}"
