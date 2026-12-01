@@ -63,3 +63,16 @@ def test_wrong_data_dir_is_still_fixed(tmp_path):
 def test_custom_upload_folder_is_checked(tmp_path):
     calls = _run(tmp_path, {'/srv/uploads': '0:0'}, upload_folder='/srv/uploads')
     assert calls == ['-R may:may /srv/uploads']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='bash entrypoint')
+def test_custom_upload_folder_inside_data_is_checked(tmp_path):
+    calls = _run(tmp_path, {'/app/data/files': '0:0'}, upload_folder='/app/data/files')
+    assert calls == ['-R may:may /app/data/files']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='bash entrypoint')
+def test_custom_upload_folder_inside_data_is_not_chowned_twice(tmp_path):
+    calls = _run(tmp_path, {'/app/data': '0:0', '/app/data/files': '0:0'},
+                 upload_folder='/app/data/files')
+    assert calls == ['-R may:may /app/data']
