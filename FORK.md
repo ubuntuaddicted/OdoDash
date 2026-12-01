@@ -85,6 +85,27 @@ on every release; fork entries there would conflict on every sync.
 on, since the sidebar's update check reads it as plain `X.Y.Z`. The fork's own
 version is the git tag: `v<upstream version>-dan.<n>`.
 
+### v0.53.0-dan.1 (2026-12-01)
+
+Based on upstream OdoDash 0.53.0 (see its entry in `CHANGELOG.md`). Upstream's
+release signs everyone out once after updating; API and Home Assistant keys,
+which OdoTrack uses, keep working.
+
+- Maintenance schedules now send their reminders. The hourly scheduler sends one
+  notification per due point, by date or by mileage, through the account's chosen
+  method; mileage uses how far the vehicle usually goes in the lead time (last 90
+  days of readings, at least 250). Migration `e1a2b3c4d5f6`.
+- A last-performed reading of 0 on a maintenance schedule now counts instead of
+  being treated as missing.
+- Docker: a root-owned uploads folder, or a custom `UPLOAD_FOLDER`, is handed to
+  the app user on start. Upstream fixed the default folder the same way (#56);
+  the merged entrypoint keeps upstream's check and adds the custom-folder one.
+- Merge migration `f2b4c6d8e0a1` joins upstream's session-token migration with
+  the fork's migrations. It changes no tables; existing databases upgrade
+  through it on start.
+- The upstream-sync workflow now opens its pull request in this fork. It had
+  been aiming at upstream, because of the `upstream` remote it adds.
+
 ### v0.52.0-dan.1 (2026-11-27)
 
 Based on upstream OdoDash 0.52.0.
