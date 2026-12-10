@@ -24,12 +24,32 @@ fi
 echo "[entrypoint] Running as may (PUID: $PUID, PGID: $PGID)"
 
 # Ensure the data + uploads directories exist, then fix ownership for bind
-# mounts. The recursive chown only runs when the top-level ownership is wrong,
+# mounts. A recursive chown only runs where a folder's own ownership is wrong,
 # so a correctly-owned (and possibly large) uploads directory doesn't slow
-# startup on every restart.
+# startup on every restart. uploads is checked separately: in a data folder
+# that already has the right owner, the mkdir above creates it as root (#56).
 mkdir -p /app/data/uploads
+DATA_FIXED=
 if [ "$(stat -c '%u:%g' /app/data)" != "$PUID:$PGID" ]; then
     chown -R may:may /app/data
+    DATA_FIXED=1
+elif [ "$(stat -c '%u:%g' /app/data/uploads)" != "$PUID:$PGID" ]; then
+    chown -R may:may /app/data/uploads
+fi
+
+# [fork] UPLOAD_FOLDER may point somewhere else, which the checks above don't
+# cover. It gets its own check, unless it sits inside /app/data and the whole
+# of /app/data was just handed over.
+UPLOAD_DIR="${UPLOAD_FOLDER:-/app/data/uploads}"
+if [ "$UPLOAD_DIR" != /app/data/uploads ]; then
+    mkdir -p "$UPLOAD_DIR"
+    case "$UPLOAD_DIR" in
+        /app/data/*) COVERED="$DATA_FIXED" ;;
+        *) COVERED= ;;
+    esac
+    if [ -z "$COVERED" ] && [ "$(stat -c '%u:%g' "$UPLOAD_DIR")" != "$PUID:$PGID" ]; then
+        chown -R may:may "$UPLOAD_DIR"
+    fi
 fi
 
 # Run database migrations as the may user. Failures are logged rather than
