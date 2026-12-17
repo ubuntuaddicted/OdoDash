@@ -46,6 +46,8 @@ BLOCKED_ENDPOINTS = {
     'api.generate_ha_token',
     'api.revoke_ha_token',
     'api.backup_restore_execute',
+    'backups.schedule',
+    'backups.delete',
     # App-wide settings and outbound integrations.
     'auth.notifications',
     'auth.smtp_settings',
@@ -53,6 +55,7 @@ BLOCKED_ENDPOINTS = {
     'auth.remove_logo',
     'auth.dvla_settings',
     'auth.uk_fuel_settings',
+    'auth.cne_fuel_settings',
     'auth.tessie_settings',
     'auth.telegram_settings',
     'auth.telegram_link',
@@ -64,8 +67,13 @@ BLOCKED_ENDPOINTS = {
     'api.tessie_test_token',
     'api.refresh_vehicle_tessie',
     'api.import_tessie_charges',
+    # An aCar backup carries VINs, plates and policy numbers, and the demo's
+    # account is shared (anyone can export it), so don't take real ones in.
+    'api.import_acar_data',
     'stations.refresh_uk_prices',
     'stations.refresh_station_uk_prices',
+    'stations.refresh_cne_prices',
+    'stations.refresh_station_cne_prices',
 }
 
 
@@ -77,7 +85,9 @@ def _refuse():
     if request.path.startswith('/api/') or request.accept_mimetypes.best == 'application/json':
         return jsonify({'error': DISABLED_MESSAGE, 'code': 'demo_mode'}), 403
     flash(DISABLED_MESSAGE, 'warning')
-    return redirect(request.referrer or url_for('main.dashboard'))
+    # The Referer comes from whoever linked here, so only follow it within this site.
+    from app.security import get_safe_redirect_url
+    return redirect(get_safe_redirect_url(request.referrer))
 
 
 def _changes_credentials():

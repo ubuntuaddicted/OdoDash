@@ -5,6 +5,7 @@ from flask_login import login_required, current_user
 from flask_babel import gettext as _
 from app import db
 from app.utils import parse_decimal
+from app.services.maintenance_reminders import close_open_reminders, sync_schedule
 from app.models import (
     Vehicle, MaintenanceSchedule, MaintenanceEvent, Expense, MAINTENANCE_TYPES,
     MAINTENANCE_GROUPS, MAINTENANCE_PART_TYPES, maintenance_group_for_type,
@@ -111,8 +112,16 @@ def history():
         events = [event for event in events if getattr(event, 'maintenance_part', None) == part_filter]
     events.sort(key=lambda e: (e.performed_date or date.min, e.id or 0), reverse=True)
     total_cost = sum(float(getattr(event, 'cost', 0) or 0) for event in events)
+    # Month blocks, the way the Fuel and Expenses lists show their rows.
+    groups = []
+    for event in events:
+        month = event.performed_date.replace(day=1) if event.performed_date else None
+        if not groups or groups[-1]['month'] != month:
+            groups.append({'month': month, 'total': 0, 'rows': []})
+        groups[-1]['total'] += float(event.cost or 0)
+        groups[-1]['rows'].append(event)
     part_names = sorted({event.maintenance_part for event in events if getattr(event, 'maintenance_part', None)})
-    return render_template('maintenance/history.html', events=events, vehicles=vehicles,
+    return render_template('maintenance/history.html', groups=groups, vehicles=vehicles,
                            selected_vehicle_id=vehicle_id,
                            maintenance_groups=MAINTENANCE_GROUPS,
                            selected_group=group_filter,
@@ -172,6 +181,7 @@ def new():
             estimated_cost=parse_decimal(request.form.get('estimated_cost')) if request.form.get('estimated_cost') else None,
             auto_remind=request.form.get('auto_remind') == 'on',
             remind_days_before=int(request.form.get('remind_days_before') or 14),
+            remind_miles_before=int(request.form.get('remind_miles_before') or 500),
         )
 
         # Set last performed if provided
@@ -192,13 +202,15 @@ def new():
 
         db.session.add(schedule)
         _record_completion(schedule)
+        db.session.flush()
+        sync_schedule(schedule)
         db.session.commit()
 
         flash(_('Maintenance schedule "%(name)s" created') % {'name': schedule.name}, 'success')
         return redirect(url_for('maintenance.index'))
 
-    # Pre-select vehicle if passed in URL
-    selected_vehicle = request.args.get('vehicle_id')
+    # Pre-select the requested vehicle, else the user's default (#77)
+    selected_vehicle = request.args.get('vehicle_id') or current_user.default_vehicle_id
 
     return render_template('maintenance/form.html',
                            schedule=None,
@@ -232,6 +244,7 @@ def edit(schedule_id):
         schedule.estimated_cost = parse_decimal(request.form.get('estimated_cost')) if request.form.get('estimated_cost') else None
         schedule.auto_remind = request.form.get('auto_remind') == 'on'
         schedule.remind_days_before = int(request.form.get('remind_days_before') or 14)
+        schedule.remind_miles_before = int(request.form.get('remind_miles_before') or 500)
 
         if request.form.get('last_performed_date'):
             schedule.last_performed_date = datetime.strptime(
@@ -242,6 +255,7 @@ def edit(schedule_id):
 
         schedule.calculate_next_due()
         _record_completion(schedule)
+        sync_schedule(schedule)
         db.session.commit()
 
         flash(_('Maintenance schedule updated'), 'success')
@@ -309,6 +323,7 @@ def complete(schedule_id):
         )
         db.session.add(expense)
 
+    sync_schedule(schedule)
     db.session.commit()
     flash(_('Maintenance "%(name)s" marked as completed') % {'name': schedule.name}, 'success')
     return redirect(url_for('maintenance.index'))
@@ -327,6 +342,7 @@ def delete(schedule_id):
 
     _record_completion(schedule)
     name = schedule.name
+    close_open_reminders(schedule)
     db.session.delete(schedule)
     db.session.commit()
 

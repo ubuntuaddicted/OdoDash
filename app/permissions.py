@@ -68,6 +68,7 @@ ENDPOINT_SCOPES = {
     'api.csv_import_execute': 'import',
     'api.backup_restore_preview': 'import',
     'api.backup_restore_execute': 'import',
+    'api.import_acar_data': 'import',
     'api.import_clarkson': 'import',
     'api.import_fuelly': 'import',
     'api.import_hammond': 'import',
@@ -88,12 +89,16 @@ ACCOUNT_ENDPOINTS = {
     'auth.menu_preferences',
     'auth.telegram_link',
     'auth.telegram_unlink',
+    'auth.oidc_link',
+    'auth.oidc_unlink',
     'api.toggle_dark_mode',
     'api.generate_api_key',
     'api.revoke_api_key',
     'api.generate_ha_token',
     'api.revoke_ha_token',
     'api.test_notification',
+    # An account's own scheduled backups (#29).
+    'backups.delete',
 }
 
 

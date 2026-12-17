@@ -101,7 +101,7 @@ Plan regular maintenance tasks:
 - Set intervals by mileage or time (e.g., oil change every 10,000 km or 12 months)
 - A vehicle tracked in engine hours takes its interval in hours instead (e.g., every 250 hours). The km and miles boxes are hidden for it, since no distance interval could be compared against an hour reading, and "due soon" means within 25 hours rather than 500
 - Track completion history
-- Automatic reminder generation
+- Automatic reminders: with "Automatically create reminder when due" on, a reminder is made once the item is within its days or distance lead, checked hourly. One reminder per service cycle; recording the work closes it. For a charge paid by distance, such as New Zealand's road user charge from 60,000 to 65,000 km, set the interval to 5,000 km, the last performed odometer to 60,000 and "Remind Distance Before" to how early you want it
 - Link to expenses when completed
 
 ## Tire Sets
@@ -142,9 +142,28 @@ Save your favorite stations:
 ## Notifications
 Configure your preferred notification method:
 - **Email**: SMTP server configuration (admin)
-- **ntfy**: Free push notifications via ntfy.sh or self-hosted
+- **ntfy**: Free push notifications via ntfy.sh or self-hosted. A server on your home network (for example `http://192.168.1.20`) works; `localhost` and link-local addresses are refused
 - **Pushover**: iOS/Android push notifications
-- **Webhook**: HTTP POST for Home Assistant, Discord, Slack, etc.
+- **Gotify**: Your own Gotify server. Enter its address and an application token. A server on your home network may use `http://`; anywhere else the address must be `https://`, because the token is sent with every message
+- **Webhook**: HTTP POST for Home Assistant, Discord, Slack, etc. The address must be a public one: private and local addresses are refused
+
+## Scheduled Backups
+An administrator can have backups made automatically under **Settings → Import /
+Export → Scheduled Backups**: daily or weekly, keeping the newest 1 to 30 copies
+(7 by default). It is off until someone turns it on.
+
+- Each copy is the same ZIP as **Download ZIP**: one account's records and
+  uploaded files. Every account with a vehicle or fuel station of its own gets
+  its own copies.
+- An account sees, downloads and deletes only its own copies. Restore one with
+  **Restore May Backup**, below.
+- The first copy is made within an hour of turning the schedule on.
+- Copies are stored in `data/backups` (see `BACKUP_FOLDER` in
+  [Configuration](configuration.md)). Each holds every file again, so allow for
+  the disk space.
+- A copy on the same server does not survive a failed disk, and it does not hold
+  user accounts or app settings. Keep a copy of the data folder, or download a
+  backup now and then and store it elsewhere.
 
 ## Import & Restore
 **Settings → Integrations → Import Data** holds the import options, including

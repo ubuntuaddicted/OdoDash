@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 
 from app import create_app, db as _db_ext
-from app.models import Expense, FuelLog, Trip, User, Vehicle
+from app.models import AppSettings, Expense, FuelLog, Trip, User, Vehicle
 from tests.conftest import TestConfig
 
 
@@ -84,6 +84,11 @@ def test_api_refusal_is_json(demo_client):
     assert response.get_json()['code'] == 'demo_mode'
 
 
+def test_backup_schedule_is_refused(demo_client):
+    demo_client.post('/backups/schedule', data={'backup_frequency': 'daily', 'backup_keep': '7'})
+    assert AppSettings.get('backup_frequency') is None
+
+
 def test_vehicle_data_stays_editable(demo_client):
     vehicle = Vehicle.query.filter_by(name='Daily Driver').one()
     before = Expense.query.count()
@@ -101,3 +106,19 @@ def test_off_by_default(app):
 
 def db_user_exists(username):
     return User.query.filter_by(username=username).first() is not None
+
+
+def test_a_refusal_does_not_follow_a_foreign_referer(demo_client):
+    response = demo_client.post('/backups/schedule', data={'backup_enabled': 'true'},
+                                headers={'Referer': 'https://evil.example/landing'})
+
+    assert response.status_code == 302
+    assert 'evil.example' not in response.location
+
+
+def test_a_refusal_goes_back_to_a_page_on_this_site(demo_client):
+    response = demo_client.post('/backups/schedule', data={'backup_enabled': 'true'},
+                                headers={'Referer': 'http://localhost/fuel/'})
+
+    assert response.status_code == 302
+    assert response.location == 'http://localhost/fuel/'

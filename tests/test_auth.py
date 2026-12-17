@@ -1,7 +1,9 @@
 """Tests for auth and admin routes in app/routes/auth.py."""
 import pytest
-from app.models import User, AppSettings
+from app.models import (User, AppSettings, FuelLog, FuelStation, MaintenanceEvent,
+                        Vehicle, vehicle_users)
 from app import db
+from app.services import account_deletion
 from config import DISPLAY_VERSION
 
 
@@ -151,6 +153,46 @@ class TestForgotPasswordRoute:
         }, follow_redirects=True)
         assert response.status_code == 200
         assert b'If an account with that email exists' in response.data
+
+
+class TestResetLinkHost:
+    """The emailed reset link must not take its host from the request."""
+
+    @staticmethod
+    def _request_reset(client, app, host, **config):
+        from unittest.mock import patch
+        with app.app_context():
+            AppSettings.set('smtp_enabled', 'true')
+            AppSettings.set('smtp_host', 'smtp.example.com')
+            AppSettings.set('smtp_username', 'user@example.com')
+            db.session.commit()
+        # TestConfig pins SERVER_NAME; a real deployment has none, so the
+        # host is whatever the request carried.
+        app.config['SERVER_NAME'] = None
+        app.config['APP_URL'] = config.get('APP_URL', '')
+        with patch('app.routes.auth.NotificationService.send_email') as send:
+            client.post('/auth/forgot-password', data={'email': 'test@example.com'},
+                        base_url=f'http://{host}')
+        assert send.call_count == 1
+        return send.call_args.args[2]  # the plain-text body
+
+    def test_app_url_beats_a_forged_host(self, client, test_user, app):
+        body = self._request_reset(client, app, 'attacker.example', APP_URL='https://cars.example.com')
+        assert 'https://cars.example.com/auth/reset-password/' in body
+        assert 'attacker.example' not in body
+
+    def test_trailing_slash_on_app_url_is_dropped(self, client, test_user, app):
+        body = self._request_reset(client, app, 'attacker.example', APP_URL='https://cars.example.com/')
+        assert 'https://cars.example.com/auth/reset-password/' in body
+        assert 'example.com//auth' not in body
+
+    def test_without_app_url_the_request_host_is_still_used(self, client, test_user, app):
+        body = self._request_reset(client, app, 'garage.local:5050')
+        assert 'http://garage.local:5050/auth/reset-password/' in body
+
+    def test_app_url_without_a_scheme_is_ignored(self, client, test_user, app):
+        body = self._request_reset(client, app, 'garage.local', APP_URL='cars.example.com')
+        assert 'http://garage.local/auth/reset-password/' in body
 
 
 class TestLogoutRoute:
@@ -439,6 +481,74 @@ class TestDeleteUserRoute:
         assert b'deleted' in response.data
         with app.app_context():
             assert db.session.get(User, user_id) is None
+
+    def _delete(self, client, user):
+        return client.post(f'/auth/users/{user.id}/delete', follow_redirects=True)
+
+    def _driver(self, vehicle):
+        """An account with access to someone else's vehicle and nothing else."""
+        driver = User(username='driver', email='driver@example.com')
+        driver.set_password('DriverPass123!')
+        db.session.add(driver)
+        driver.shared_vehicles.append(vehicle)
+        db.session.commit()
+        return driver
+
+    def test_an_account_with_its_own_records_is_kept_and_told_why(
+            self, admin_client, test_user, sample_vehicle):
+        db.session.add(FuelStation(user_id=test_user.id, name='Corner Station'))
+        db.session.commit()
+
+        response = self._delete(admin_client, test_user)
+
+        assert response.status_code == 200
+        page = response.get_data(as_text=True)
+        assert 'testuser was not deleted' in page
+        assert 'Vehicles (1), Fuel Stations (1)' in page
+        assert db.session.get(User, test_user.id) is not None
+        assert db.session.get(Vehicle, sample_vehicle.id).owner_id == test_user.id
+
+    def test_records_on_a_shared_vehicle_keep_the_account(
+            self, admin_client, sample_vehicle):
+        driver = self._driver(sample_vehicle)
+        db.session.add(FuelLog(vehicle_id=sample_vehicle.id, user_id=driver.id, odometer=1000))
+        db.session.commit()
+
+        response = self._delete(admin_client, driver)
+
+        assert response.status_code == 200
+        assert 'Fuel Logs (1)' in response.get_data(as_text=True)
+        assert db.session.get(User, driver.id) is not None
+
+    def test_service_history_alone_keeps_the_account(self, admin_client, sample_vehicle):
+        # Nothing but this table points at the driver, so the delete used to
+        # succeed and leave the row for the next account to reuse the id.
+        driver = self._driver(sample_vehicle)
+        db.session.add(MaintenanceEvent(vehicle_id=sample_vehicle.id, user_id=driver.id,
+                                        name='Oil change', maintenance_type='oil_change'))
+        db.session.commit()
+
+        response = self._delete(admin_client, driver)
+
+        assert 'Maintenance History (1)' in response.get_data(as_text=True)
+        assert db.session.get(User, driver.id) is not None
+
+    def test_access_to_a_shared_vehicle_does_not_keep_the_account(
+            self, admin_client, sample_vehicle):
+        driver_id = self._driver(sample_vehicle).id
+
+        self._delete(admin_client, db.session.get(User, driver_id))
+
+        assert db.session.get(User, driver_id) is None
+        assert db.session.get(Vehicle, sample_vehicle.id) is not None
+        assert db.session.query(vehicle_users).filter_by(user_id=driver_id).count() == 0
+
+    def test_every_record_that_can_keep_an_account_has_a_name(self, app):
+        tables = {table.name for table in db.metadata.tables.values()
+                  if table is not vehicle_users
+                  and any(fk.column.table is User.__table__ for fk in table.foreign_keys)}
+
+        assert tables == set(account_deletion.RECORD_LABELS)
 
     def test_delete_self_prevented(self, admin_client, admin_user, app):
         user_id = admin_user.id
@@ -738,6 +848,90 @@ class TestEditUserRoute:
         }, follow_redirects=True)
         assert response.status_code == 200
         assert b'Email already in use' in response.data
+
+    def test_edit_user_page_shows_editable_username(self, admin_client, test_user):
+        response = admin_client.get(f'/auth/users/{test_user.id}/edit')
+        assert b'name="username"' in response.data
+        assert b'value="testuser"' in response.data
+
+    def test_post_edit_user_rename(self, admin_client, test_user, app):
+        response = admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': '  driver_one  ',
+            'email': 'test@example.com',
+        }, follow_redirects=True)
+        assert b'User driver_one updated successfully' in response.data
+        with app.app_context():
+            assert User.query.filter_by(username='testuser').first() is None
+            assert User.query.filter_by(username='driver_one').first() is not None
+
+    def test_renamed_user_logs_in_with_the_new_name_only(self, admin_client, client, test_user):
+        admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': 'driver_one', 'email': 'test@example.com',
+        })
+        admin_client.get('/auth/logout')
+        old = client.post('/auth/login', data={
+            'username': 'testuser', 'password': 'TestPass123!'}, follow_redirects=True)
+        assert b'Invalid username or password' in old.data
+        new = client.post('/auth/login', data={
+            'username': 'driver_one', 'password': 'TestPass123!'}, follow_redirects=True)
+        assert b'Invalid username or password' not in new.data
+
+    def test_rename_keeps_the_users_vehicles(self, admin_client, sample_vehicle, test_user, app):
+        admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': 'driver_one', 'email': 'test@example.com',
+        })
+        with app.app_context():
+            renamed = User.query.filter_by(username='driver_one').first()
+            assert [v.id for v in renamed.get_all_vehicles()] == [sample_vehicle.id]
+
+    def test_rename_to_taken_username_is_refused(self, admin_client, test_user, admin_user, app):
+        response = admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': 'admin', 'email': 'test@example.com',
+        }, follow_redirects=True)
+        assert b'Username already exists' in response.data
+        with app.app_context():
+            assert User.query.filter_by(username='testuser').first() is not None
+
+    def test_rename_taken_check_ignores_case(self, admin_client, test_user, admin_user, app):
+        response = admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': 'ADMIN', 'email': 'test@example.com',
+        }, follow_redirects=True)
+        assert b'Username already exists' in response.data
+        with app.app_context():
+            assert User.query.filter_by(username='testuser').first() is not None
+
+    def test_rename_to_blank_or_too_long_is_refused(self, admin_client, test_user, app):
+        for bad in ('   ', 'x' * 65):
+            response = admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+                'username': bad, 'email': 'test@example.com',
+            }, follow_redirects=True)
+            assert b'Username is required' in response.data
+        with app.app_context():
+            assert User.query.filter_by(username='testuser').first() is not None
+
+    def test_changing_only_the_case_of_own_name_is_allowed(self, admin_client, test_user, app):
+        admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'username': 'TestUser', 'email': 'test@example.com',
+        })
+        with app.app_context():
+            assert User.query.filter_by(username='TestUser').first() is not None
+
+    def test_admin_can_rename_themselves_and_stay_signed_in(self, admin_client, admin_user, app):
+        response = admin_client.post(f'/auth/users/{admin_user.id}/edit', data={
+            'username': 'boss', 'email': 'admin@example.com',
+        }, follow_redirects=True)
+        assert b'updated successfully' in response.data
+        # Still signed in: a protected page loads instead of bouncing to login.
+        assert admin_client.get('/auth/settings').status_code == 200
+        with app.app_context():
+            assert User.query.filter_by(username='boss').first() is not None
+
+    def test_post_without_username_field_keeps_the_name(self, admin_client, test_user, app):
+        admin_client.post(f'/auth/users/{test_user.id}/edit', data={
+            'email': 'other@example.com',
+        })
+        with app.app_context():
+            assert User.query.filter_by(username='testuser').first().email == 'other@example.com'
 
     def test_get_edit_user_non_admin_forbidden(self, auth_client, test_user):
         response = auth_client.get(f'/auth/users/{test_user.id}/edit', follow_redirects=True)

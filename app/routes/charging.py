@@ -6,7 +6,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 from app import db
 from app.utils import parse_decimal, utcnow
-from app.models import Vehicle, ChargingSession, CHARGER_TYPES
+from app.models import Vehicle, ChargingSession, FuelStation, CHARGER_TYPES
+from app.routes.log_helpers import move_to_posted_vehicle
 
 bp = Blueprint('charging', __name__, url_prefix='/charging')
 
@@ -79,6 +80,14 @@ def charging_log(vehicle_ids, page, per_page=SESSIONS_PER_PAGE):
         summary=summary,
         charger_types=dict(CHARGER_TYPES),
     )
+
+
+def _stations():
+    """Saved stations for the form's dropdown, favourites and most used first."""
+    return FuelStation.query.order_by(
+        FuelStation.is_favorite.desc(),
+        FuelStation.times_used.desc()
+    ).all()
 
 
 @bp.route('/')
@@ -166,13 +175,14 @@ def new():
         flash(_('Charging session logged successfully'), 'success')
         return redirect(url_for('charging.index'))
 
-    # Pre-select vehicle if provided
-    selected_vehicle_id = request.args.get('vehicle_id', type=int)
+    # Pre-select the requested vehicle, else the user's default (#77)
+    selected_vehicle_id = request.args.get('vehicle_id', type=int) or current_user.default_vehicle_id
 
     return render_template('charging/form.html',
                            session=None,
                            vehicles=ev_vehicles,
                            charger_types=CHARGER_TYPES,
+                           stations=_stations(),
                            selected_vehicle_id=selected_vehicle_id)
 
 
@@ -187,6 +197,12 @@ def edit(session_id):
     if session.vehicle not in vehicles:
         flash(_('Access denied'), 'error')
         return redirect(url_for('charging.index'))
+
+    # A session can sit on a vehicle that is no longer marked electric. Keep it
+    # on offer, or the picker would land on another one and saving would move
+    # the session there.
+    if session.vehicle not in ev_vehicles:
+        ev_vehicles.insert(0, session.vehicle)
 
     if request.method == 'POST':
         start_soc, err = parse_soc(request.form.get('start_soc'))
@@ -223,6 +239,8 @@ def edit(session_id):
         if session.kwh_added and session.cost_per_kwh and not session.total_cost:
             session.total_cost = round(session.kwh_added * session.cost_per_kwh, 2)
 
+        move_to_posted_vehicle(session, ev_vehicles)
+
         db.session.commit()
         flash(_('Charging session updated successfully'), 'success')
         return redirect(url_for('charging.index'))
@@ -231,6 +249,7 @@ def edit(session_id):
                            session=session,
                            vehicles=ev_vehicles,
                            charger_types=CHARGER_TYPES,
+                           stations=_stations(),
                            selected_vehicle_id=session.vehicle_id)
 
 

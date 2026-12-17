@@ -4,7 +4,8 @@ from datetime import timedelta
 import pytest
 
 from app import db
-from app.models import AppSettings, FuelLog, User
+from app.models import (AppSettings, Attachment, FuelLog, FuelPriceHistory,
+                        FuelStation, User)
 from app.services import telegram_bot
 from app.utils import utcnow
 
@@ -101,6 +102,49 @@ class TestLogging:
         assert FuelLog.query.count() == 0
         assert sample_vehicle.name in reply
 
+    def test_undo_removes_what_was_added_to_the_entry(
+            self, app, linked_user, sample_vehicle, tmp_path):
+        app.config['UPLOAD_FOLDER'] = str(tmp_path)
+        _reply('40L 4800tk 45230km')
+        log = FuelLog.query.one()
+        # A receipt and a station added on the web before undoing.
+        receipt = tmp_path / 'receipt.pdf'
+        receipt.write_bytes(b'receipt')
+        station = FuelStation(user_id=linked_user.id, name='Corner', times_used=1)
+        db.session.add(station)
+        db.session.flush()
+        db.session.add_all([
+            Attachment(filename=receipt.name, original_filename='receipt.pdf',
+                       fuel_log_id=log.id),
+            FuelPriceHistory(station_id=station.id, user_id=linked_user.id,
+                             fuel_log_id=log.id, date=log.date, fuel_type='petrol',
+                             price_per_unit=log.price_per_unit),
+        ])
+        db.session.commit()
+
+        _reply('/undo')
+
+        assert not receipt.exists()
+        assert FuelPriceHistory.query.count() == 0
+        assert station.times_used == 0
+
+    def test_undo_leaves_an_unlinked_station_price_alone(
+            self, app, linked_user, sample_vehicle):
+        _reply('40L 4800tk 45230km')
+        log = FuelLog.query.one()
+        station = FuelStation(user_id=linked_user.id, name='Corner', times_used=1)
+        db.session.add(station)
+        db.session.flush()
+        db.session.add(FuelPriceHistory(
+            station_id=station.id, user_id=linked_user.id, date=log.date,
+            fuel_type='petrol', price_per_unit=log.price_per_unit))
+        db.session.commit()
+
+        _reply('/undo')
+
+        assert FuelPriceHistory.query.count() == 1
+        assert station.times_used == 1
+
     def test_undo_leaves_web_entries_alone(self, app, linked_user, sample_vehicle):
         db.session.add(FuelLog(vehicle_id=sample_vehicle.id, user_id=linked_user.id,
                                date=utcnow().date(), odometer=100, volume=10))
@@ -189,3 +233,51 @@ class TestRoutes:
         db.session.commit()
         auth_client.post('/auth/telegram/link')
         assert db.session.get(User, test_user.id).telegram_link_code
+
+
+class TestIssue80:
+    """A US account typing litres and "@50" got 17.83 us_gal at 891.30 USD."""
+
+    def _us_account(self, linked_user, sample_vehicle):
+        linked_user.volume_unit = 'us_gal'
+        linked_user.currency = 'USD'
+        for _ in range(3):
+            db.session.add(FuelLog(vehicle_id=sample_vehicle.id, user_id=linked_user.id,
+                                   date=utcnow().date() - timedelta(days=3), odometer=1000,
+                                   volume=10, total_cost=28, price_per_unit=2.8))
+        db.session.commit()
+
+    def test_mixed_units_need_an_explicit_price_or_total(self, app, linked_user, sample_vehicle):
+        linked_user.volume_unit = 'us_gal'
+        linked_user.currency = 'USD'
+        db.session.commit()
+
+        reply = _reply('17.826L @50 odo 157528 full')
+
+        assert FuelLog.query.count() == 0
+        assert 'Nothing was saved' in reply
+        assert '$50' in reply and '@3.50/gal' in reply
+
+        reply = _reply('17.826L $50 odo 157528 full')
+
+        log = FuelLog.query.one()
+        assert log.total_cost == 50
+        assert log.volume == pytest.approx(4.709)
+        assert log.price_per_unit == pytest.approx(50 / log.volume, abs=0.001)
+        assert log.odometer == 157528
+        assert '4.71 gal' in reply and '50 USD' in reply
+
+    def test_unusual_bare_price_needs_clarification_even_in_account_units(
+            self, app, linked_user, sample_vehicle):
+        self._us_account(linked_user, sample_vehicle)
+
+        assert 'Nothing was saved' in _reply('12.5 gal @50 45230mi')
+        assert FuelLog.query.count() == 3
+
+    def test_reply_for_a_normal_gallon_fill_is_quiet(self, app, linked_user, sample_vehicle):
+        self._us_account(linked_user, sample_vehicle)
+
+        reply = _reply('12.5 gal $3.05/gal 45230mi')
+
+        assert '12.5 gal' in reply and '38.12 USD' in reply
+        assert 'usually pays' not in reply

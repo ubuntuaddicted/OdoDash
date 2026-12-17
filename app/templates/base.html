@@ -25,6 +25,10 @@
                 document.documentElement.classList.remove('dark');
             }
 
+            // Lets the CSS hold back what a deferred script will take over, so
+            // it does not flash in before the script has run.
+            document.documentElement.classList.add('js');
+
             if (serverPref !== null) {
                 localStorage.setItem('may-theme', serverPref ? 'dark' : 'light');
             }
@@ -544,8 +548,7 @@
         ] %}
         {% set nav_visible = [] %}
         {% for item in nav_sections %}
-            {% set flag = current_user|attr('show_menu_' ~ item[0]) %}
-            {% if flag is not defined or flag %}{% if nav_visible.append(item) %}{% endif %}{% endif %}
+            {% if feature_enabled(item[0]) %}{% if nav_visible.append(item) %}{% endif %}{% endif %}
         {% endfor %}
         {% macro nav_item(href, label, active, icon_name) -%}
         <a href="{{ href }}" class="ds-nav__item{% if active %} is-active{% endif %}"{% if active %} aria-current="page"{% endif %}>
@@ -587,7 +590,7 @@
             </nav>
 
             <div class="ds-side__footer">
-                {% if current_user.show_quick_entry and can_write('fuel') %}
+                {% if current_user.show_quick_entry and can_write('fuel') and feature_enabled('fuel') %}
                 <a href="{{ url_for('fuel.quick') }}" data-quick-fuel class="ds-btn ds-btn--primary ds-btn--block" title="{{ _('Quick Fuel Entry') }}">
                     {{ icon('plus', 16) }}<span>{{ _('Fuel') }}</span>
                 </a>
@@ -764,7 +767,10 @@
             if (confirmMessage && !window.confirm(confirmMessage)) return;
             const form = document.createElement('form');
             form.method = 'POST';
-            form.action = btn.getAttribute('data-post-url');
+            // Only ever post to this site: the attribute is read back from the page.
+            const target = new URL(btn.getAttribute('data-post-url'), window.location.href);
+            if (target.origin !== window.location.origin) return;
+            form.action = target.href;
             const tokenInput = document.createElement('input');
             tokenInput.type = 'hidden';
             tokenInput.name = 'csrf_token';
