@@ -111,8 +111,26 @@
         </div>
         <div class="form-grid">
             <div class="ds-field">
-                <label class="ds-field__label" for="location">{{ _('Location') }}</label>
+                <label class="ds-field__label" for="{{ 'station_choice' if stations else 'location' }}">{{ _('Location') }}</label>
+                {#- Pick a saved station to fill the box, or type any name. Only the
+                    text is saved, so a station can be renamed or removed later
+                    without touching old sessions. -#}
+                {% if stations %}
+                {% set loc = session.location if session and session.location else '' %}
+                {% set ns = namespace(done=false) %}
+                <select id="station_choice" class="ds-control" autocomplete="off">
+                    <option value="">{{ _('Select station or enter manually...') }}</option>
+                    {% for station in stations %}
+                    {% set label = station.name ~ ((' (' ~ station.brand ~ ')') if station.brand else '') %}
+                    {% set pick = not ns.done and loc and loc == label %}
+                    {% if pick %}{% set ns.done = true %}{% endif %}
+                    <option value="{{ station.id }}" data-name="{{ label }}"{% if pick %} selected{% endif %}>
+                        {%- if station.is_favorite %}★ {% endif %}{{ label }}</option>
+                    {% endfor %}
+                </select>
+                {% endif %}
                 <input type="text" name="location" id="location" class="ds-control"
+                       {%- if stations %} aria-label="{{ _('Location') }}"{% endif %}
                        value="{{ session.location if session and session.location else '' }}" placeholder="{{ _('e.g., Home, Walmart, ChargePoint Station') }}">
             </div>
             <div class="ds-field">
@@ -137,6 +155,7 @@ document.addEventListener('DOMContentLoaded', function () {
     var odometer = document.getElementById('odometer');
     var kwh = document.getElementById('kwh_added');
     var rate = document.getElementById('cost_per_kwh');
+    var isEditing = {{ 'true' if session else 'false' }};
 
     // kWh x price fills in the total; typing a total yourself wins.
     function calculateTotalCost() {
@@ -153,7 +172,8 @@ document.addEventListener('DOMContentLoaded', function () {
         // Electric plant is metered in engine hours like any other machine, so
         // the field is labelled from the vehicle rather than the account (#324).
         if (v.dataset.readingLabel) document.getElementById('odometer-reading-label').textContent = v.dataset.readingLabel;
-        var tessie = v.dataset.usesTessie === 'true' && v.dataset.tessieOdometer;
+        // Tessie only knows today's reading, so a past session keeps its own.
+        var tessie = !isEditing && v.dataset.usesTessie === 'true' && v.dataset.tessieOdometer;
         document.getElementById('tessie-odometer-badge').hidden = !tessie;
         document.getElementById('tessie-odometer-note').hidden = !tessie;
         odometer.readOnly = !!tessie;
@@ -161,6 +181,24 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     form.querySelectorAll('[name="vehicle_id"]').forEach(function (el) { el.addEventListener('change', updateVehicle); });
     updateVehicle();
+
+    // A saved station fills the location box; typing there drops the pick if
+    // the text no longer matches an entry.
+    var choice = document.getElementById('station_choice');
+    var locationInput = document.getElementById('location');
+    if (choice) {
+        choice.addEventListener('change', function () {
+            var opt = choice.options[choice.selectedIndex];
+            if (opt && opt.value) locationInput.value = opt.getAttribute('data-name');
+        });
+        locationInput.addEventListener('input', function () {
+            var match = '';
+            Array.prototype.forEach.call(choice.options, function (opt) {
+                if (!match && opt.value && opt.getAttribute('data-name') === locationInput.value) match = opt.value;
+            });
+            choice.value = match;
+        });
+    }
 });
 </script>
 {% endblock %}

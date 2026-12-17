@@ -102,46 +102,62 @@ import/restore (May, CSV, Hammond, Clarkson, Fuelly), REST API,
 Home Assistant, calendar feed, DVLA and UK fuel prices. Ordered by value for
 the effort. Agree the scope of each item before building it.
 
-Targets set 2026-11-25 (milestones on GitHub): **0.53.0** is the small items and the ones the
-maintainer needs; **0.54.0** follows; items with no target are open for contributors
+Targets set 2026-11-25 (milestones on GitHub): **0.53.0** was the small items and the ones the
+maintainer needed; **0.54.0** followed and the rest moved to **0.55.0** (2026-12-05); 0.55.0 shipped on 2026-12-06 with Chile prices, username change and starter reminders, and what was not started moved to **0.56.0**; 0.56.0 shipped on 2026-12-08 with bulk actions, feature toggles, aCar import and maintenance reminders by odometer, and what was not started moved to **0.57.0**; 0.57.0 shipped on 2026-12-10 with Gotify, Discord and Slack notifications and a saved-station dropdown on the charging form, and what was not started moved to **0.58.0**; 0.58.0 shipped on 2026-12-16 with OIDC single sign-on and gallons in the Telegram quick log, and what was not started moved to **0.59.0**; items with no target are open for contributors
 (`help wanted`) or need a design first.
 
-- [ ] **Scheduled auto-backup** (#29, 0.53.0). Today a backup is a manual export. Run the
-      full backup on a schedule and keep the last N copies in the data
-      folder; later, email it or send it to S3/Paperless (LubeLogger,
+- [x] **Scheduled auto-backup** (#29, 0.54.0). Daily or weekly full backups, one per
+      account, the newest N kept in the data folder, listed in Settings. Still
+      open for later: email them or send them to S3/Paperless (LubeLogger,
       MotoMate do this).
-- [ ] **Fuelio and Drivvo import** (#27, 0.54.0). The big import sources still
+- [ ] **Fuelio and Drivvo import** (#27, 0.59.0). The big import sources still
       missing (Drivvo shows "Soon" in Settings). Needs a real export file of
       each as a fixture first.
-- [ ] **More notification channels** (#28, 0.54.0): Discord, Gotify, Slack, Matrix next to
-      email, ntfy, Pushover, webhook and Telegram.
-- [ ] **OIDC/SSO sign-in** (#48, no target; Authelia, Authentik, Keycloak) for homelab users.
-      Larger item: needs its own plan (account matching by email, registration
-      mode, API keys stay local).
+- [ ] **LubeLogger import** (#65, no target; help wanted). Fuel, service, repair and
+      upgrade records today go through the generic CSV import with hand-made
+      column mapping. A dedicated importer needs a real LubeLogger export as a
+      fixture first.
+- [x] **Change a username from the admin edit page** (#66, 0.55.0; asked for in
+      discussion #62). Today only email, password, admin flag and role can be edited,
+      so the default `admin` name stays. Needs a unique, case-insensitive check and
+      the signed-in admin kept signed in after renaming themselves.
+- [ ] **More notification channels** (#28, 0.59.0): Discord, Slack (through the webhook) and
+      Gotify shipped in 0.57.0; Matrix is still open. They sit next to email, ntfy,
+      Pushover, webhook and Telegram.
+- [ ] **Station services and a vehicle-based filter** (#78, 0.59.0). Mark what each
+      station offers (petrol, diesel, EV) and show only matching stations for the
+      selected vehicle in the fuel and charging forms. The saved-station dropdown on
+      the charging form shipped in 0.57.0. Charger speed, plug types and OpenChargeMap
+      data come later.
+- [x] **OIDC/SSO sign-in** (#48, 0.58.0; Authelia, Authentik, Keycloak, Pocket ID) for homelab users.
+      Optional, off by default. Each person connects their account from Settings (email
+      matching is opt-in), accounts are created only if asked, API keys stay local. See
+      [Configuration](configuration.md#single-sign-on-openid-connect).
 - [ ] **Receipt OCR** (#48, no target; local, optional) to prefill fuel and expense forms.
       Already named in the feature plan above.
 - [ ] **VIN decode** (#48, no target; NHTSA, optional) to fill make, model and year.
-- [ ] **Feature toggles** (#43, 0.54.0; Tracktor keeps five instance-wide toggles in its config table: fuel log, maintenance, compliance, reminders, overview, set from a Settings tab). Switch whole features (charging, trips, tires,
+- [x] **Feature toggles** (#43, 0.56.0; Tracktor keeps five instance-wide toggles in its config table: fuel log, maintenance, compliance, reminders, overview, set from a Settings tab). Switch whole features (charging, trips, tires,
       documents) off so unused sections disappear (Tracktor). Menu visibility
       exists; this would also hide the data entry points.
-- [ ] **Bulk actions** (#42, 0.54.0, after #29) on lists: duplicate, move to another vehicle, delete
-      several (LubeLogger).
+- [ ] **Bulk actions** (#42, after #29) on lists: duplicate, move to another vehicle, delete
+      several (LubeLogger). 0.56.0 shipped edit, move and delete on the fuel and expense lists;
+      duplicate and the other lists are still open.
 - [ ] **Custom fields** on records (#47, needs a design; LubeLogger).
 - [ ] **Sale history PDF** (#45, help wanted) for selling a vehicle: all records in one report
       (MASHINA).
 - [ ] **Tyre tread depth** measurements (#44, help wanted; not on the tire form today).
 - [ ] **Kiosk / wall display** (#48, no target) view with live refresh (LubeLogger).
 - [ ] **OpenAPI spec** (#46, help wanted) for the REST API.
-- [ ] **Bangladesh paperwork types** (#39, 0.53.0; Tracktor already ships country-specific paperwork, India's pollution certificate, so the idea has a precedent). Add Tax Token, Fitness Certificate and
+- [x] **Bangladesh paperwork types** (#39, 0.53.0; Tracktor already ships country-specific paperwork, India's pollution certificate, so the idea has a precedent). Add Tax Token, Fitness Certificate and
       Route Permit as reminder and document types (English names; the road tax
       and registration types are UK-flavoured today).
-- [ ] **Driving Licence reminder and document type** (#40, 0.53.0, decide first). A licence belongs to a
+- [x] **Driving Licence reminder and document type** (#40, 0.53.0). A licence belongs to a
       person, but a reminder needs a vehicle today (`vehicle_id` is required),
       so the simple version attaches it to the owner's main vehicle. Person-level
       reminders would be a larger change with a migration; decide before
       building. New type names need translations in every catalogue
       (`scripts/fill_po.py`).
-- [ ] **Starter reminders for a new vehicle** (#41, 0.53.0). When a vehicle is added, offer
+- [x] **Starter reminders for a new vehicle** (#41, 0.55.0). When a vehicle is added, offer
       to create its main paperwork reminders in one step (registration, tax,
       insurance, fitness) with their due dates.
 

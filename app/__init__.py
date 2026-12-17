@@ -413,6 +413,16 @@ def create_app(config_class=Config):
         fonts = url_for('static', filename='fonts/')
         return source.replace('url(../fonts/', 'url(' + fonts).replace('</', '<\\/')
 
+    @app.context_processor
+    def inject_feature_toggle():
+        def feature_enabled(key):
+            """Template helper: is ``key`` switched on for the signed-in user?"""
+            if not (current_user and current_user.is_authenticated):
+                return True
+            return current_user.feature_enabled(key)
+
+        return {'feature_enabled': feature_enabled}
+
     # Make languages and branding available in templates
     @app.context_processor
     def inject_globals():
@@ -550,7 +560,7 @@ def create_app(config_class=Config):
         fmt = formats.get(style, formats['default'])
         return value.strftime(fmt)
 
-    from app.routes import main, auth, vehicles, fuel, expenses, api, reminders, maintenance, documents, stations, recurring, homeassistant, calendar, trips, charging, notes, allowance, search, tires, design
+    from app.routes import main, auth, vehicles, fuel, expenses, api, reminders, maintenance, documents, stations, recurring, homeassistant, calendar, trips, charging, notes, allowance, search, tires, design, backups
     app.register_blueprint(main.bp)
     app.register_blueprint(auth.bp)
     app.register_blueprint(vehicles.bp)
@@ -571,6 +581,7 @@ def create_app(config_class=Config):
     app.register_blueprint(search.bp)
     app.register_blueprint(tires.bp)
     app.register_blueprint(design.bp)
+    app.register_blueprint(backups.bp)
 
     # Per-user permissions (#285) — refuse writes the account's role does not
     # cover, and expose can_write() to templates.
@@ -767,6 +778,32 @@ def _start_reminder_scheduler(app):
                         )
             except Exception as e:
                 logger.error(f"Error in UK fuel price scheduler: {e}")
+
+            try:
+                with app.app_context():
+                    from app.services.cne_fuel_prices import CNEFuelPriceService
+                    cne_stats = CNEFuelPriceService.refresh_if_due()
+                    if cne_stats:
+                        logger.info(
+                            f"CNE fuel price check: {cne_stats['prices']} prices "
+                            f"from {cne_stats['matched']} stations, "
+                            f"{cne_stats['unmatched']} unmatched, "
+                            f"errors: {cne_stats['errors']}"
+                        )
+            except Exception as e:
+                logger.error(f"Error in CNE fuel price scheduler: {e}")
+
+            try:
+                with app.app_context():
+                    from app.services.scheduled_backup import run_scheduled_backups
+                    backup_stats = run_scheduled_backups()
+                    if backup_stats['created'] or backup_stats['failed']:
+                        logger.info(
+                            f"Scheduled backup: {backup_stats['created']} created, "
+                            f"{backup_stats['failed']} failed"
+                        )
+            except Exception as e:
+                logger.error(f"Error in backup scheduler: {e}")
 
             # Check every hour
             time.sleep(3600)

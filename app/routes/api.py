@@ -20,7 +20,9 @@ from app.models import (
     Document, Trip, ChargingSession, VehiclePart, FuelPriceHistory, Attachment,
     TRIP_PURPOSES, CHARGER_TYPES, fuel_type_label
 )
+from app.services.acar_import import AcarImportError, import_acar, parse_upload
 from app.services.backup_export import build_full_backup
+from app.services.record_deletion import delete_expense, delete_fuel_log
 from app.services.tessie import TessieService
 from app.services.uploads import INLINE_EXTENSIONS, SCRIPTLESS_EXTENSIONS, extension_of
 from app.services.backup_restore import (
@@ -166,6 +168,12 @@ def test_notification():
         if not user_key:
             return jsonify({'success': False, 'error': 'Please enter your Pushover user key'})
         success, error = NotificationService.send_pushover(user_key, title, message)
+    elif method == 'gotify':
+        server_url = request.form.get('gotify_url', '').strip()
+        if not server_url:
+            return jsonify({'success': False, 'error': 'Please enter your Gotify server address'})
+        token = request.form.get('gotify_token') or current_user.gotify_token or None
+        success, error = NotificationService.send_gotify(server_url, token, title, message)
     elif method == 'telegram':
         success, error = NotificationService.send_telegram(
             current_user.telegram_chat_id, title, message)
@@ -704,8 +712,7 @@ def api_delete_fuel_log(log_id):
     if log.vehicle not in user.get_all_vehicles():
         return jsonify({'error': 'Fuel log not found or access denied', 'code': 'not_found'}), 404
 
-    db.session.delete(log)
-    db.session.commit()
+    delete_fuel_log(log, user.id)
 
     return jsonify({'success': True, 'message': 'Fuel log deleted'})
 
@@ -885,8 +892,7 @@ def api_delete_expense(expense_id):
     if expense.vehicle not in user.get_all_vehicles():
         return jsonify({'error': 'Expense not found or access denied', 'code': 'not_found'}), 404
 
-    db.session.delete(expense)
-    db.session.commit()
+    delete_expense(expense)
 
     return jsonify({'success': True, 'message': 'Expense deleted'})
 
@@ -1008,10 +1014,12 @@ def api_create_trip(vehicle_id):
     """
     Create a trip
 
-    Required fields: date, start_odometer, purpose
+    Required fields: date, purpose; start_odometer is also required unless
+    start_odometer_reuse_last is true
     Optional fields: end_odometer, start_fuel_level, end_fuel_level, description,
-    start_location, end_location, notes, and from this fork start_time,
-    end_time (HH:MM or HH:MM:SS) and gps_distance
+    start_location, end_location, notes, start_odometer_reuse_last,
+    start_location_reuse_last, and from this fork start_time, end_time
+    (HH:MM or HH:MM:SS) and gps_distance
     """
     user = get_api_user()
     vehicle = db.get_or_404(Vehicle, vehicle_id)
@@ -1023,7 +1031,34 @@ def api_create_trip(vehicle_id):
     if not data:
         return jsonify({'error': 'JSON body required', 'code': 'invalid_request'}), 400
 
-    required = ['date', 'start_odometer', 'purpose']
+    reuse_start_odometer = data.get('start_odometer_reuse_last', False)
+    reuse_start_location = data.get('start_location_reuse_last', False)
+
+    for flag, value in (
+        ('start_odometer_reuse_last', reuse_start_odometer),
+        ('start_location_reuse_last', reuse_start_location),
+    ):
+        if not isinstance(value, bool):
+            return jsonify({
+                'error': f'{flag} must be a boolean',
+                'code': 'validation_error'
+            }), 400
+
+    if reuse_start_odometer and data.get('start_odometer') not in (None, ''):
+        return jsonify({
+            'error': 'start_odometer must not be provided when start_odometer_reuse_last is true',
+            'code': 'validation_error'
+        }), 400
+
+    if reuse_start_location and data.get('start_location') not in (None, ''):
+        return jsonify({
+            'error': 'start_location must not be provided when start_location_reuse_last is true',
+            'code': 'validation_error'
+        }), 400
+
+    required = ['date', 'purpose']
+    if not reuse_start_odometer:
+        required.append('start_odometer')
     for field in required:
         if data.get(field) is None or data.get(field) == '':
             return jsonify({'error': f'{field} is required', 'code': 'validation_error'}), 400
@@ -1040,8 +1075,26 @@ def api_create_trip(vehicle_id):
     except (TypeError, ValueError):
         return jsonify({'error': 'Invalid date format. Use YYYY-MM-DD', 'code': 'validation_error'}), 400
 
+    if reuse_start_odometer:
+        has_cached_odometer = (
+            vehicle.uses_tessie_odometer() and vehicle.tessie_last_odometer
+        )
+        if not has_cached_odometer and not vehicle.has_odometer_readings():
+            return jsonify({
+                'error': 'No previous odometer reading exists; set start_odometer_reuse_last to false and provide start_odometer',
+                'code': 'validation_error'
+            }), 400
+        start_odometer_value = vehicle.get_last_odometer()
+    else:
+        start_odometer_value = data['start_odometer']
+
+    if reuse_start_location:
+        start_location = vehicle.get_last_trip_location()
+    else:
+        start_location = data.get('start_location')
+
     try:
-        start_odometer = parse_decimal(data['start_odometer'])
+        start_odometer = parse_decimal(start_odometer_value)
         end_odometer = parse_decimal(data.get('end_odometer'))
     except ValueError:
         return jsonify({'error': 'Odometer values must be numeric', 'code': 'validation_error'}), 400
@@ -1070,7 +1123,7 @@ def api_create_trip(vehicle_id):
         end_fuel_level=end_fuel_level,
         purpose=data['purpose'],
         description=data.get('description'),
-        start_location=data.get('start_location'),
+        start_location=start_location,
         end_location=data.get('end_location'),
         notes=data.get('notes')
     )
@@ -1800,7 +1853,7 @@ def export_csv():
         writer.writerow([
             'id', 'vehicle_id', 'vehicle_name', 'title', 'description', 'reminder_type',
             'due_date', 'recurrence', 'recurrence_interval', 'notify_days_before',
-            'is_completed', 'completed_at', 'created_at'
+            'is_completed', 'completed_at', 'created_at', 'due_odometer'
         ])
         for vehicle in current_user.get_all_vehicles():
             for reminder in vehicle.reminders.all():
@@ -1811,7 +1864,8 @@ def export_csv():
                     reminder.recurrence, reminder.recurrence_interval, reminder.notify_days_before,
                     reminder.is_completed,
                     reminder.completed_at.isoformat() if reminder.completed_at else '',
-                    reminder.created_at.isoformat() if reminder.created_at else ''
+                    reminder.created_at.isoformat() if reminder.created_at else '',
+                    reminder.due_odometer if reminder.due_odometer is not None else ''
                 ])
         zip_file.writestr('reminders.csv', reminders_csv.getvalue())
 
@@ -2121,6 +2175,8 @@ def export_json():
                 'notification_sent': reminder.notification_sent,
                 'is_completed': reminder.is_completed,
                 'completed_at': reminder.completed_at.isoformat() if reminder.completed_at else None,
+                'due_odometer': reminder.due_odometer,
+                'due_by_date': reminder.due_by_date,
                 'created_at': reminder.created_at.isoformat() if reminder.created_at else None
             })
 
@@ -2142,6 +2198,7 @@ def export_json():
                 'auto_remind': schedule.auto_remind,
                 'remind_days_before': schedule.remind_days_before,
                 'remind_miles_before': schedule.remind_miles_before,
+                'reminded_key': schedule.reminded_key,
                 'is_active': schedule.is_active,
                 'created_at': schedule.created_at.isoformat() if schedule.created_at else None
             })
@@ -2664,16 +2721,16 @@ def import_clarkson():
         import re
 
         # Find Vehicles INSERT statements
-        vehicle_pattern = r"INSERT INTO [`']?Vehicles[`']?\s+(?:VALUES\s*)?\(([^)]+)\)"
+        vehicle_pattern = r"INSERT INTO [`']?Vehicles[`']?\s+(?:VALUES\s*)?\(([^()]{1,4000})\)"
         vehicle_matches = re.findall(vehicle_pattern, content, re.IGNORECASE)
 
         # Also try multi-value inserts
-        vehicle_multi_pattern = r"INSERT INTO [`']?Vehicles[`']?[^;]*VALUES\s*((?:\([^)]+\)\s*,?\s*)+)"
+        vehicle_multi_pattern = r"INSERT INTO [`']?Vehicles[`']?[^;]{0,2000}VALUES\s*((?:\([^()]{1,4000}\)\s*(?:,\s*)?)+)"
         vehicle_multi_matches = re.findall(vehicle_multi_pattern, content, re.IGNORECASE)
 
         for match in vehicle_multi_matches:
             # Extract individual value tuples
-            tuples = re.findall(r'\(([^)]+)\)', match)
+            tuples = re.findall(r'\(([^()]{1,4000})\)', match)
             vehicle_matches.extend(tuples)
 
         for values_str in vehicle_matches:
@@ -2715,14 +2772,14 @@ def import_clarkson():
 
         # Find Fuel INSERT statements — table may be named `Fuel` or `Fuelups`
         # Clarkson format: INSERT INTO `Fuel` VALUES (id, vehicleId, fuelAmount, fuelUnitCost, totalCost, odometerReading, dateTime, fullTank, missedFillUp, userId, fuelUnit, location, lat, lng)
-        fuel_pattern = r"INSERT INTO [`']?(?:Fuel|Fuelups)[`']?\s+(?:VALUES\s*)?\(([^)]+)\)"
+        fuel_pattern = r"INSERT INTO [`']?(?:Fuel|Fuelups)[`']?\s+(?:VALUES\s*)?\(([^()]{1,4000})\)"
         fuel_matches = re.findall(fuel_pattern, content, re.IGNORECASE)
 
-        fuel_multi_pattern = r"INSERT INTO [`']?(?:Fuel|Fuelups)[`']?[^;]*VALUES\s*((?:\([^)]+\)\s*,?\s*)+)"
+        fuel_multi_pattern = r"INSERT INTO [`']?(?:Fuel|Fuelups)[`']?[^;]{0,2000}VALUES\s*((?:\([^()]{1,4000}\)\s*(?:,\s*)?)+)"
         fuel_multi_matches = re.findall(fuel_multi_pattern, content, re.IGNORECASE)
 
         for match in fuel_multi_matches:
-            tuples = re.findall(r'\(([^)]+)\)', match)
+            tuples = re.findall(r'\(([^()]{1,4000})\)', match)
             fuel_matches.extend(tuples)
 
         for values_str in fuel_matches:
@@ -2809,6 +2866,32 @@ def clean_sql_string(value):
     if (value.startswith("'") and value.endswith("'")) or (value.startswith('"') and value.endswith('"')):
         value = value[1:-1]
     return value.replace("\\'", "'").replace('\\"', '"')
+
+
+@bp.route('/import/acar', methods=['POST'])
+@login_required
+def import_acar_data():
+    """Import an aCar full backup (.abp) or CSV export (.csv)."""
+    target = url_for('auth.settings') + '#integrations'
+    file = request.files.get('file')
+    if not file or not file.filename:
+        flash(_('No file selected'), 'error')
+        return redirect(target)
+    try:
+        parsed = parse_upload(file.filename, file.read())
+        stats = import_acar(parsed, current_user)
+        flash(_('aCar import complete: %(vehicles)s new vehicles, %(fuel)s fuel logs, %(services)s services, %(expenses)s expenses, %(parts)s parts, %(reminders)s reminders (%(skipped)s skipped)') % {
+            'vehicles': stats['vehicles'], 'fuel': stats['fuel_logs'],
+            'services': stats['services'], 'expenses': stats['expenses'], 'parts': stats['parts'], 'reminders': stats['reminders'],
+            'skipped': stats['skipped']}, 'success')
+    except AcarImportError as e:
+        db.session.rollback()
+        flash(_('Import failed: %(error)s') % {'error': str(e)}, 'error')
+    except Exception as e:
+        db.session.rollback()
+        logger.error("aCar import failed: %s\n%s", e, traceback.format_exc())
+        flash(_('Import failed: %(error)s') % {'error': str(e)}, 'error')
+    return redirect(target)
 
 
 @bp.route('/import/fuelly', methods=['POST'])

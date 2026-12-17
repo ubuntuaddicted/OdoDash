@@ -123,11 +123,13 @@ class User(UserMixin, db.Model):
     # Notification preferences
     email_reminders = db.Column(db.Boolean, default=True)
     reminder_days_before = db.Column(db.Integer, default=7)  # Days before due date to notify
-    notification_method = db.Column(db.String(20), default='email')  # email, webhook, ntfy, pushover, none
+    notification_method = db.Column(db.String(20), default='email')  # email, webhook, ntfy, pushover, gotify, telegram, none
     webhook_url = db.Column(db.String(500))  # URL to POST notifications to
     ntfy_topic = db.Column(db.String(200))  # ntfy.sh topic or custom server URL
     ntfy_token = db.Column(db.String(200))  # access token for authenticated ntfy servers (#90)
     pushover_user_key = db.Column(db.String(50))  # Pushover user key
+    gotify_url = db.Column(db.String(500))  # Gotify server address (#28)
+    gotify_token = db.Column(db.String(200))  # Gotify application token (#28)
 
     # Password reset
     password_reset_token = db.Column(db.String(100), unique=True, index=True)
@@ -140,6 +142,11 @@ class User(UserMixin, db.Model):
     # holds a credential that can reach the full /api/v1 surface.
     ha_token = db.Column(db.String(64), unique=True, index=True)
     ha_token_created_at = db.Column(db.DateTime)
+
+    # OpenID Connect: a fingerprint of the provider and its stable user id (see
+    # services.oidc.identity_key), saved when the account is connected so a
+    # later email change there cannot reach this account.
+    oidc_sub = db.Column(db.String(255), unique=True, index=True)
 
     # Telegram bot: the private chat linked to this account, and the one-time
     # code the user sends the bot to link it.
@@ -185,6 +192,15 @@ class User(UserMixin, db.Model):
                                       backref=db.backref('shared_users', lazy='dynamic'))
     fuel_logs = db.relationship('FuelLog', backref='user', lazy='dynamic')
     expenses = db.relationship('Expense', backref='user', lazy='dynamic')
+
+    def feature_enabled(self, key):
+        """Whether this user keeps ``key`` (``charging``, ``trips``...) switched on.
+
+        The ``show_menu_*`` columns are the switches. A missing or NULL value
+        counts as on, so a feature only disappears when it was turned off.
+        Switching one off hides it; it never touches the stored records.
+        """
+        return getattr(self, f'show_menu_{key}', True) is not False
 
     def get_id(self):
         """What Flask-Login stores in the session and remember-me cookies."""
@@ -516,7 +532,7 @@ class Vehicle(db.Model):
     def currency_symbol(self):
         return get_currency_symbol(self.owner.currency if self.owner else None)
 
-    def get_odometer_readings(self):
+    def get_odometer_readings(self, start=None, end=None):
         """Every logged odometer reading as ``(date, reading)``, oldest first.
 
         The same four sources as :meth:`get_last_odometer`: fuel logs, trips
@@ -524,17 +540,34 @@ class Vehicle(db.Model):
         vehicle's reading unit, as stored. A fuel log without a reading is
         left out by its own rule; elsewhere an empty or zero reading is.
         """
+        start = start.date() if isinstance(start, datetime) else start
+        end = end.date() if isinstance(end, datetime) else end
+
         readings = []
-        readings += db.session.query(FuelLog.date, FuelLog.odometer).filter(
-            FuelLog.vehicle_id == self.id, FuelLog.recorded_odometer_filter()).all()
-        readings += db.session.query(ChargingSession.date, ChargingSession.odometer).filter(
-            ChargingSession.vehicle_id == self.id, ChargingSession.odometer > 0).all()
-        readings += db.session.query(Expense.date, Expense.odometer).filter(
-            Expense.vehicle_id == self.id, Expense.odometer > 0).all()
-        readings += db.session.query(Trip.date, Trip.start_odometer).filter(
-            Trip.vehicle_id == self.id, Trip.start_odometer > 0).all()
-        readings += db.session.query(Trip.date, Trip.end_odometer).filter(
-            Trip.vehicle_id == self.id, Trip.end_odometer > 0).all()
+
+        def apply_date_filter(query, date_column):
+            if start is not None:
+                query = query.filter(date_column >= start)
+            if end is not None:
+                query = query.filter(date_column < end)
+            return query
+
+        fuel_query = db.session.query(FuelLog.date, FuelLog.odometer).filter(
+            FuelLog.vehicle_id == self.id, FuelLog.recorded_odometer_filter())
+        charging_query = db.session.query(ChargingSession.date, ChargingSession.odometer).filter(
+            ChargingSession.vehicle_id == self.id, ChargingSession.odometer > 0)
+        expense_query = db.session.query(Expense.date, Expense.odometer).filter(
+            Expense.vehicle_id == self.id, Expense.odometer > 0)
+        trip_start_query = db.session.query(Trip.date, Trip.start_odometer).filter(
+            Trip.vehicle_id == self.id, Trip.start_odometer > 0)
+        trip_end_query = db.session.query(Trip.date, Trip.end_odometer).filter(
+            Trip.vehicle_id == self.id, Trip.end_odometer > 0)
+
+        readings += apply_date_filter(fuel_query, FuelLog.date).all()
+        readings += apply_date_filter(charging_query, ChargingSession.date).all()
+        readings += apply_date_filter(expense_query, Expense.date).all()
+        readings += apply_date_filter(trip_start_query, Trip.date).all()
+        readings += apply_date_filter(trip_end_query, Trip.date).all()
         return sorted((day, float(value)) for day, value in readings)
 
     def _reading_in(self, raw, distance_unit):
@@ -592,12 +625,14 @@ class Vehicle(db.Model):
         """
         start = start.date() if isinstance(start, datetime) else start
         end = end.date() if isinstance(end, datetime) else end
-        before, within = [], []
-        for day, value in self.get_odometer_readings():
-            if day < start:
-                before.append(value)
-            elif day < end:
-                within.append(value)
+        before = [
+            value
+            for _, value in self.get_odometer_readings(end=start)
+        ]
+        within = [
+            value
+            for _, value in self.get_odometer_readings(start=start, end=end)
+        ]
         if not within:
             return 0
         baseline = max(before) if before else min(within)
@@ -923,6 +958,18 @@ class Vehicle(db.Model):
 
         return max(fuel_odo, trip_odo, charge_odo, expense_odo)
 
+    def get_last_trip_location(self):
+        """Get the most recent location based on the last trip.
+
+        Returns the location of the last trip, or None if no trips exist.
+        """
+        last_trip = self.trips.order_by(
+            Trip.date.desc(),
+            Trip.start_odometer.desc(),
+            Trip.id.desc(),
+        ).first()
+        return last_trip.end_location if last_trip else None
+
     def get_fitted_tire_set(self):
         """The tire set currently on this vehicle, or None (#293)."""
         for tire_set in self.tire_sets.all():
@@ -1186,6 +1233,7 @@ class Vehicle(db.Model):
 # explicitly so unknown/custom types can fall back to the petrol factor.
 FUEL_CO2_KG_PER_LITRE = {
     'petrol': 2.31,
+    'petrol_mid': 2.31,
     'petrol_premium': 2.31,  # same hydrocarbon; octane rating does not change tailpipe CO2
     'diesel': 2.68,
     'lpg': 1.51,
@@ -1511,27 +1559,75 @@ class Reminder(db.Model):
     is_completed = db.Column(db.Boolean, default=False)
     completed_at = db.Column(db.DateTime)
 
+    # Reminders raised by a maintenance schedule (#72). due_odometer is in the
+    # vehicle's own reading unit. due_by_date is False when only a reading
+    # makes this due: due_date then just records the day it was raised.
+    maintenance_schedule_id = db.Column(
+        db.Integer, db.ForeignKey('maintenance_schedules.id', ondelete='SET NULL'))
+    due_odometer = db.Column(db.Float)
+    due_by_date = db.Column(db.Boolean, default=True)
+    maintenance_schedule = db.relationship(
+        'MaintenanceSchedule', backref=db.backref('reminders', lazy='dynamic'))
+
     # Tracking
     created_at = db.Column(db.DateTime, default=utcnow)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
+    def has_date(self):
+        """False for a reminder that only an odometer reading makes due."""
+        return self.due_by_date is not False
+
+    def reading_left(self):
+        """How far to the due reading (negative once passed), or None."""
+        if self.due_odometer is None or self.vehicle is None:
+            return None
+        return self.due_odometer - (self.vehicle.get_last_odometer() or 0)
+
+    def is_reading_near(self):
+        """Within the schedule's lead distance of the due reading, or past it."""
+        left = self.reading_left()
+        if left is None:
+            return False
+        schedule = self.maintenance_schedule
+        return left <= (schedule.reading_lead() if schedule else MAINTENANCE_DUE_SOON_DISTANCE)
+
     def is_overdue(self):
-        """Check if reminder is past due date"""
+        """Past the due date, or at the due reading"""
         from datetime import date
-        return not self.is_completed and self.due_date < date.today()
+        if self.is_completed:
+            return False
+        left = self.reading_left()
+        if left is not None and left <= 0:
+            return True
+        return self.has_date() and self.due_date < date.today()
 
     def is_upcoming(self, days=7):
         """Check if reminder is coming up within specified days"""
         from datetime import date, timedelta
-        if self.is_completed:
+        if self.is_completed or self.is_overdue():
             return False
+        if not self.has_date() or self.is_reading_near():
+            return True
         today = date.today()
         return today <= self.due_date <= today + timedelta(days=days)
 
     def days_until_due(self):
-        """Calculate days until due date"""
+        """Days to the due date, or None when there is no date."""
         from datetime import date
+        if not self.has_date():
+            return None
         return (self.due_date - date.today()).days
+
+    def urgency_days(self):
+        """Days-like figure for sorting and colouring: below 0 is overdue,
+        0 is due now. A reading that is near or passed outranks a far date."""
+        days = self.days_until_due()
+        left = self.reading_left()
+        if left is not None and left <= 0:
+            return days if days is not None and days < 0 else -1
+        if days is None or self.is_reading_near():
+            return min(days, 0) if days is not None else 0
+        return days
 
     def expense_category(self):
         """The expense category to pre-select when logging an expense for
@@ -1546,7 +1642,8 @@ class Reminder(db.Model):
             'title': self.title,
             'description': self.description,
             'reminder_type': self.reminder_type,
-            'due_date': self.due_date.isoformat() if self.due_date else None,
+            'due_date': self.due_date.isoformat() if self.due_date and self.has_date() else None,
+            'due_odometer': self.due_odometer,
             'recurrence': self.recurrence,
             'is_completed': self.is_completed,
             'is_overdue': self.is_overdue(),
@@ -1670,6 +1767,8 @@ FUEL_TYPES = [
     # A premium grade sold at its own price (Octane in Bangladesh, Super
     # unleaded in the UK, Premium in the US). Priced separately, but burned
     # as petrol for consumption purposes (see FUEL_FAMILY).
+    # Markets with three grades (Chile: 93/95/97) price the middle one apart.
+    ('petrol_mid', _l('Mid-grade petrol')),
     ('petrol_premium', _l('Premium petrol (Octane)')),
     ('diesel', _l('Diesel')),
     ('electric', _l('Electric')),
@@ -1702,6 +1801,7 @@ PROPULSION_TO_FUEL = {
 # which grade a mixed tank ran on, so splitting them would leave a vehicle that
 # alternates grades with no consumption figure at all.
 FUEL_FAMILY = {
+    'petrol_mid': 'petrol',
     'petrol_premium': 'petrol',
 }
 
@@ -1885,6 +1985,7 @@ TIRE_TYPES = [
 # vehicle metered in hours (issue #282). Distance-tracked vehicles use 500,
 # in whichever of km or miles their odometer reads.
 MAINTENANCE_DUE_SOON_HOURS = 25
+MAINTENANCE_DUE_SOON_DISTANCE = 500  # km or miles
 
 
 class MaintenanceSchedule(db.Model):
@@ -1932,6 +2033,10 @@ class MaintenanceSchedule(db.Model):
     is_active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime, default=utcnow)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
+
+    # The service cycle that already has its automatic reminder (see due_key),
+    # so completing or deleting that reminder does not bring it back.
+    reminded_key = db.Column(db.String(64))
 
     # Relationships
     vehicle = db.relationship('Vehicle', backref=db.backref('maintenance_schedules', lazy='dynamic', cascade='all, delete-orphan'))
@@ -2027,26 +2132,41 @@ class MaintenanceSchedule(db.Model):
 
         return False
 
-    def is_due_soon(self, current_odometer=None, days=14, distance=None):
+    def due_key(self):
+        """Identifies the current service cycle by its next-due point."""
+        on = self.next_due_date.isoformat() if self.next_due_date else ''
+        return f'{on}|{self.next_due_odometer or ""}'
+
+    def reading_lead(self):
+        """How far ahead of the next-due reading counts as soon."""
+        if self.tracks_hours():
+            # 500 "miles" of lead would mean 500 engine hours (#282).
+            return MAINTENANCE_DUE_SOON_HOURS
+        if self.remind_miles_before is None:
+            return MAINTENANCE_DUE_SOON_DISTANCE
+        return self.remind_miles_before
+
+    def is_due_soon(self, current_odometer=None, days=None, distance=None):
         """Check if maintenance is due soon.
 
         ``distance`` is how far ahead of the next-due reading still counts as
-        soon, in the vehicle's own unit. Left unset it is 500 km or miles for
-        a distance-tracked vehicle and 25 engine hours for an hours-tracked
-        one — 500 hours would put a tractor's every service permanently in
-        the amber (issue #282).
+        soon, in the vehicle's own unit, and ``days`` the same for the date.
+        Left unset they are the schedule's own lead times; an hours-tracked
+        vehicle uses 25 engine hours (issue #282).
         """
         from datetime import date, timedelta
 
         # Check date-based
         if self.next_due_date:
+            if days is None:
+                days = 14 if self.remind_days_before is None else self.remind_days_before
             if self.next_due_date <= date.today() + timedelta(days=days):
                 return True
 
         # Check odometer-based
         if self.next_due_odometer and current_odometer:
             if distance is None:
-                distance = MAINTENANCE_DUE_SOON_HOURS if self.tracks_hours() else 500
+                distance = self.reading_lead()
             if current_odometer >= (self.next_due_odometer - distance):
                 return True
 
@@ -2076,6 +2196,14 @@ class MaintenanceEvent(db.Model):
             'odometer': self.odometer, 'notes': self.notes,
             'created_at': self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class RecurringHistoryConfirmation(db.Model):
+    """Receipt kept until the signed preview can no longer be submitted."""
+    __tablename__ = 'recurring_history_confirmations'
+
+    nonce = db.Column(db.String(32), primary_key=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
 
 
 class RecurringExpense(db.Model):
@@ -2112,25 +2240,30 @@ class RecurringExpense(db.Model):
     vehicle = db.relationship('Vehicle', backref=db.backref('recurring_expenses', lazy='dynamic', cascade='all, delete-orphan'))
     user = db.relationship('User', backref=db.backref('recurring_expenses', lazy='dynamic'))
 
-    def calculate_next_due(self):
-        """Calculate next due date based on frequency"""
-        from datetime import date
+    WEEK_INTERVALS = {'weekly': 1, 'biweekly': 2}
+    MONTH_INTERVALS = {'monthly': 1, 'quarterly': 3, 'biannual': 6, 'yearly': 12}
+
+    def following_date(self, period, steps=1):
+        """Advance one period, restoring the original day after shorter months."""
         from dateutil.relativedelta import relativedelta
 
-        base_date = self.last_generated or self.start_date
+        if self.frequency in self.WEEK_INTERVALS:
+            return period + timedelta(weeks=steps * self.WEEK_INTERVALS[self.frequency])
+        if self.frequency in self.MONTH_INTERVALS:
+            last_day = calendar.monthrange(period.year, period.month)[1]
+            scheduled_day = min(self.start_date.day, last_day)
+            anchor = self.start_date.day if period.day == scheduled_day else period.day
+            return period + relativedelta(months=steps * self.MONTH_INTERVALS[self.frequency], day=anchor)
+        raise ValueError('Unknown recurrence frequency')
 
-        if self.frequency == 'weekly':
-            self.next_due = base_date + relativedelta(weeks=1)
-        elif self.frequency == 'biweekly':
-            self.next_due = base_date + relativedelta(weeks=2)
-        elif self.frequency == 'monthly':
-            self.next_due = base_date + relativedelta(months=1)
-        elif self.frequency == 'quarterly':
-            self.next_due = base_date + relativedelta(months=3)
-        elif self.frequency == 'biannual':
-            self.next_due = base_date + relativedelta(months=6)
-        elif self.frequency == 'yearly':
-            self.next_due = base_date + relativedelta(years=1)
+    def calculate_next_due(self):
+        """Update a saved schedule after generating its current occurrence."""
+        try:
+            self.next_due = self.following_date(self.last_generated or self.start_date)
+        except ValueError:
+            # Older schedules may contain an unknown frequency. Let the
+            # processor's non-advancing-date guard stop that catch-up run.
+            return
 
         # Check if past end date
         if self.end_date and self.next_due > self.end_date:
@@ -2157,6 +2290,7 @@ class RecurringExpense(db.Model):
 PRICE_SOURCES = {
     'uk_fuel_prices': 'UK Fuel Price Scheme',
     'tankerkoenig': 'Tankerkönig',
+    'cne_chile': 'CNE Chile (Bencina en Línea)',
 }
 
 

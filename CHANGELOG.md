@@ -10,6 +10,122 @@ This file starts at 0.28.0. Notes for earlier releases are on the
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-16
+
+### Added
+
+- Optional single sign-on with OpenID Connect (#48). Set `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` and the login page gets a **Sign in with …** button for Pocket ID, Authelia, Authentik, Keycloak or any other standard provider. It is off by default and password login is unchanged. Each person connects their account once under Settings → Account & Security; `OIDC_LINK_BY_EMAIL=true` matches accounts by email instead (an address the provider marks as unverified is refused), only for instances where registration is closed and the provider does not let people claim addresses they do not own. No account is created unless `OIDC_AUTO_CREATE=true`, and then it is read-only. New column `users.oidc_sub`. See the Configuration docs.
+- The Telegram quick log understands gallons: `gal`, `gallons` and prices such as `$3.65/gal`. A unit typed in the message is converted to your volume unit, and you get a warning when the unit price is far from what the vehicle usually pays.
+
+### Changed
+
+- Maintenance History is grouped by month with a total for each, and shows the day beside every entry, the way the Fuel and Expenses lists do.
+
+### Fixed
+
+- Telegram asks you to clarify a bare `@amount` when the volume uses a different unit from your settings or the price differs sharply from recent fill-ups. Nothing is saved until you send the whole message again with a total and its currency, or a price with its unit (#80).
+- The Trips list excludes archived vehicles from its filters, trip rows and statistics (#81).
+- The Expenses list no longer fails with a server error on PostgreSQL. It now reads years and months with standard SQL instead of the SQLite-only `strftime`. Contributed by [@higyigma](https://github.com/higyigma) in #82.
+- Maintenance History rows have their side padding again. The dates, amounts and notes no longer touch the edges of the card.
+
+## [0.57.0] - 2026-12-10
+
+### Added
+
+- Discord and Slack notifications (#28). Choose Webhook as the notification method and paste the Discord or Slack webhook address. The message now carries the `content` and `text` fields those services read, built from the title and message, so it no longer arrives as an empty message. Every field the webhook already sent is still there. Discord's 2000 character limit is respected.
+- Gotify notifications (#28). Pick Gotify under Settings → Notifications, then enter your server address and an application token. The token is kept out of the address, never shown again after saving (leave the box blank to keep it, or tick Remove the saved token), and is only sent over `https://`, except to a server on your home network, which may use `http://`. **Run the database migration on upgrade**: it adds two columns to users, which the container does by itself on startup.
+- The Location box on the charging form offers your saved stations, favourites and most used first, the way the fuel form does (#78). Any typed name still works.
+- Scheduled Backups has an on/off switch in its header. Frequency and Copies to keep appear only while it is on. A failed-disk warning is now a callout instead of a loose line.
+- Fuel and Expenses lists show their tick boxes only after you press **Bulk edit**. The button reads **Done** while you are selecting, and pressing it again leaves selection mode.
+
+### Changed
+
+- Notification and integration errors (email, ntfy, Pushover, webhook, DVLA, Tessie, reminders) now show a short reason instead of the raw error text, and the full detail goes to the server log. Before, the text could name a host, a port or a request address.
+
+### Fixed
+
+- The default vehicle from Settings is now pre-selected on the Charging, Maintenance, Documents, Reminders and Recurring add forms. They used to pick the first vehicle alphabetically (#77).
+- A long expense description no longer pushes the group badge and receipt count onto a second line. The name is cut with an ellipsis (the full text is in the tooltip) and the badges stay in view.
+- The bulk action bar, and on phones the tick column, no longer flash on screen for a moment when the page loads.
+- On phones, a single filter on the Fuel or Expenses list now fills its row, and log rows line up their title with the amount.
+
+### Security
+
+- A failed Telegram request no longer shows the bot token. It says "Could not reach Telegram" and logs the detail on the server.
+- The demo-mode refusal only returns to a page on this site, and buttons that post to an address only post to this site. This closes the open CodeQL alerts for error text, redirects and DOM text.
+
+## [0.56.0] - 2026-12-08
+
+### Added
+
+- Bulk actions on the Fuel and Expenses lists. Tick several records (or every record matching the filters) and edit them together, move them to another vehicle, or delete them. Each action opens over the list (a bottom sheet on phones) and shows what is selected before anything changes. Editing covers expense category, maintenance type, part name and vendor, and fill-up station, fuel type, full tank and missed fill-up. Moving warns about odometer readings and fuel types that do not fit the other vehicle, and asks whether to convert when it uses another distance unit. There is no undo button: before an edit is applied, the old and new values are listed with what it takes to go back.
+- Filters by station and year on the Fuel list, and by vendor on the Expenses list.
+- Maintenance items have a "Remind Distance Before" setting. A reminder raised by the odometer shows the reading it is due at and how far is left, and becomes overdue when you pass it, not when a date goes by.
+- Switching a feature off in Settings now hides it throughout the app, including
+  the menu, dashboard, vehicle page and quick-add. Your saved records are kept.
+- aCar import. Settings → Integrations → aCar accepts a full aCar backup (`.abp`) or a CSV export and brings in vehicles, fill-ups, services and expenses, plus vehicle parts, service reminders and vehicle details (body style, colour, engine, insurance policy, purchase price) from a backup. Payment type, fuel grade, locations and tags go into each record's notes. Volumes and odometer readings are converted to your unit settings, and importing the same file again skips what is already there. Trips are not imported yet. The existing Fuelly importer does not read aCar files, since aCar's columns differ from Fuelly's.
+
+### Security
+
+- Notifications no longer reach this server or a link-local address, including the cloud metadata address, and a redirect is checked the same way as the first request. A webhook address is now resolved before sending, so a public-looking name that points to a private address is refused. An ntfy server on your home network (for example `http://192.168.1.20`) still works; one on `localhost` does not, because `localhost` inside the container is the container itself.
+- A crafted import file with thousands of unmatched brackets could keep the server busy for a long time. The Clarkson import now handles it at once. A row whose value contains a bracket, such as `Golf (Mk7)`, is skipped instead of being imported cut short.
+- The Home Assistant fuel endpoint and the update check no longer return raw error text to the caller; the details go to the server log.
+
+### Fixed
+
+- Deleting a fill-up or expense through the API now removes its receipt files too, as deleting it on the web does. A deleted fill-up also takes its station price with it and lowers the station's "used" count. The Telegram bot's `/undo` does the same for a receipt or station you added to that fill-up. Files and prices already left behind by earlier deletes are not cleaned up.
+- Deleting or editing a fill-up no longer removes or takes over a station price that a live price sync saved for the same day at the same price. Fill-ups from before price rows were linked to them are still cleaned up when the price was saved along with the fill-up; one that was added by editing the fill-up later now stays, and can be deleted from the station's price history.
+- "Automatically create reminder when due" on maintenance items now creates a reminder, by date or by odometer. Before, the box was saved but nothing happened. **After upgrading, every item already inside its window gets a reminder on the next hourly check**, so you may see several at once.
+- The vehicle page marks maintenance as overdue or due soon by odometer too, not only by date.
+- Changing the vehicle while editing an expense, trip or charging session now moves it. Before, the form said it had saved but the entry stayed on the old vehicle.
+- The monthly chart on the Timeline page counts entries dated the 1st in their own month, not the month before.
+- Editing a charging session on a vehicle that takes its odometer from Tessie keeps the session's own reading, instead of replacing it with today's.
+
+## [0.55.1] - 2026-12-06
+
+### Security
+
+- Password reset emails can now link to a public address you set with `APP_URL` (for example `https://cars.example.com`), instead of the address the request arrived on. **If you use email password resets, set `APP_URL`.** Without it the link is built as before. See Configuration.
+  Reported privately by @p-w, thank you.
+
+## [0.55.0] - 2026-12-06
+
+### Added
+
+- Chile fuel prices. Admins can enter a free CNE API account in Settings →
+  Integrations → Chile Fuel Prices; saved stations are matched to the nearest
+  CNE station within 1 km and their 93, 95, 97 and diesel prices recorded, in
+  the background every six hours or with **Update Chile Prices**. Contributed by
+  @seniordevops7 in #63.
+- A "Mid-grade petrol" fuel type, for markets that sell three petrol grades.
+  It keeps its own price series and counts as petrol for consumption.
+- An administrator can now change a user's username on the Edit User page (Settings > Users), including their own, so the default `admin` name does not have to stay. A name that is empty, longer than 64 characters or already taken by another account (ignoring case) is refused. The person stays signed in, keeps their vehicles and records, and signs in with the new name from then on (#66).
+- After you add a vehicle, an optional Set up reminders step lists its main paperwork (insurance, registration, road tax, MOT/inspection, tax token and fitness certificate) with a due-date field for each. Fill in the ones you want, leave the rest empty, or skip the step. Each reminder created repeats every year and is a normal reminder you can edit afterwards. A vehicle that already has reminders is not offered the step again (#41).
+- Latitude and longitude on the station form. The two fields were hidden and nothing filled them; they are now visible and are what Chile price matching uses (and breaks ties for the UK).
+
+### Changed
+
+- A live price refresh (UK or Chile) no longer overwrites a price you recorded from a logged fill-up.
+
+## [0.54.0] - 2026-12-02
+
+### Added
+
+- When creating a recurring expense, start with the next payment or choose past payments to record. The preview flags expenses within three days and supports up to 500 past payments. Month-based schedules recover after a short month and respect a manually moved next due date (#21).
+
+- Scheduled backups. An administrator can have the full backup made daily or weekly under Settings > Import / Export and choose how many copies to keep (7 by default, up to 30). Every account with a vehicle or fuel station of its own gets its own copies, which only that account can list, download or delete. They are stored in the `backups` folder inside the data folder, or in `BACKUP_FOLDER`. It is off until an administrator turns it on (#29).
+- The trip REST API now supports reusing the vehicle's latest odometer and latest trip location with `start_odometer_reuse_last` and `start_location_reuse_last`. Contributed by @ajain-93 in #60.
+- A new trip now starts with the Start Location filled in from the selected vehicle's last trip, and it follows the vehicle when you switch. A location you type yourself is kept, and so is the prefilled one when you load a template that has no start location. Contributed by @ajain-93 in #55 (#54).
+- A small database migration (a short-lived receipt table for the past-payment preview) runs automatically on start. Back up your data folder first (#21).
+
+### Fixed
+
+- The Home Assistant endpoints counted distance only up to the latest fuel-up. `total_distance` now comes from the odometer readings, as in the app, over the same period as the other figures, and the `/summary` total no longer adds kilometres, miles and engine hours together: it uses your distance unit and leaves out vehicles tracked in hours. Contributed by @ajain-93 in #53 (#52).
+- Switching trip templates now restores the vehicle's last known start location when the selected template does not define one. (#60)
+- The trip API no longer treats the zero fallback as a previous odometer reading when reusing the latest reading; callers must provide `start_odometer` if no reading exists. (#60)
+- Deleting a user who still had records, such as a vehicle, a fuel station or a fill-up on a shared vehicle, ended in a server error. The account is now kept, and the message lists what it still has. An account whose only record was maintenance history was deleted and left that history behind for the next new account; it is now kept too.
+- Choosing no template on the New Trip form no longer clears a start location you typed by hand.
+
 ## [0.53.0] - 2026-11-27
 
 ### Security

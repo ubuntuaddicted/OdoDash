@@ -6,6 +6,7 @@ from app import db
 from app.utils import parse_decimal, parse_fuel_level, shared_reading_unit
 from flask import jsonify
 from app.models import Vehicle, Trip, TripTemplate, TRIP_PURPOSES
+from app.routes.log_helpers import move_to_posted_vehicle
 from app.security import get_safe_redirect_url
 
 bp = Blueprint('trips', __name__, url_prefix='/trips')
@@ -20,7 +21,7 @@ def index():
     """List trips, newest first, with vehicle / purpose / year filters."""
     from app.routes.log_helpers import month_start, group_by_month, monthly_totals
 
-    vehicles = current_user.get_all_vehicles()
+    vehicles = [v for v in current_user.get_all_vehicles() if v.is_active]
     selected_vehicle = next((v for v in vehicles if v.id == request.args.get('vehicle', type=int)), None)
     vehicle_ids = [selected_vehicle.id] if selected_vehicle else [v.id for v in vehicles]
     purpose_labels = dict(TRIP_PURPOSES)
@@ -147,12 +148,15 @@ def new():
 
     # Get last odometer for selected vehicle
     last_odometer = 0
+    last_trip_location = None
     if selected_vehicle_id:
         vehicle = next((v for v in vehicles if v.id == selected_vehicle_id), None)
         if vehicle:
             last_odometer = vehicle.get_last_odometer()
+            last_trip_location = vehicle.get_last_trip_location()
     elif len(vehicles) == 1:
         last_odometer = vehicles[0].get_last_odometer()
+        last_trip_location = vehicles[0].get_last_trip_location()
 
     templates = TripTemplate.query.filter_by(user_id=current_user.id).order_by(TripTemplate.name).all()
 
@@ -162,6 +166,7 @@ def new():
                            purposes=TRIP_PURPOSES,
                            selected_vehicle_id=selected_vehicle_id,
                            last_odometer=last_odometer,
+                           last_trip_location=last_trip_location,
                            templates=templates,
                            preload_template_id=preload_template_id)
 
@@ -196,6 +201,7 @@ def edit(trip_id):
         trip.start_location = request.form.get('start_location')
         trip.end_location = request.form.get('end_location')
         trip.notes = request.form.get('notes')
+        move_to_posted_vehicle(trip, vehicles)
 
         db.session.commit()
         flash(_('Trip updated successfully'), 'success')

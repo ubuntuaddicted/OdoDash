@@ -1,9 +1,11 @@
 import os
 import uuid
 import requests
-from flask import Blueprint, render_template, redirect, url_for, flash, request, current_app, jsonify
+from urllib.parse import parse_qs, urlparse
+from flask import Blueprint, render_template, redirect, url_for, flash, request, current_app, jsonify, abort, session
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_babel import gettext as _
+from sqlalchemy import func
 from werkzeug.utils import secure_filename
 from app import db
 from app.models import User, AppSettings, USER_ROLES, USER_ROLE_DESCRIPTIONS, ROLE_EDITOR, ROLE_WRITE_SCOPES
@@ -12,10 +14,16 @@ from app.security import (
     validate_webhook_url, admin_required, login_throttle
 )
 from app.services.notifications import NotificationService
+from app.services import account_deletion, scheduled_backup, oidc
 from app.services.uploads import remove_unused_upload
 from config import APP_VERSION, DISPLAY_VERSION, RELEASE_CHANNEL, GITHUB_REPO
 
 bp = Blueprint('auth', __name__, url_prefix='/auth')
+
+MENU_FEATURE_KEYS = (
+    'vehicles', 'fuel', 'expenses', 'reminders', 'maintenance', 'recurring',
+    'documents', 'stations', 'trips', 'charging', 'notes', 'allowance', 'tires',
+)
 
 
 @bp.route('/login', methods=['GET', 'POST'])
@@ -58,6 +66,93 @@ def login():
     return render_template('auth/login.html', **_login_page_context())
 
 
+@bp.route('/oidc/login')
+def oidc_login():
+    if not oidc.is_enabled():
+        abort(404)
+    if current_user.is_authenticated:
+        return redirect(get_start_page_url(current_user))
+    # Keep a safe return address across the round trip to the provider.
+    session['oidc_next'] = get_safe_redirect_url(request.args.get('next'), default=None)
+    return _to_provider(url_for('auth.login'))
+
+
+@bp.route('/oidc/link', methods=['POST'])
+@login_required
+def oidc_link():
+    if not oidc.is_enabled():
+        abort(404)
+    session.pop('oidc_link', None)
+    response = _to_provider(url_for('auth.settings') + '#account')
+    # Tie the intent to this request's state, so that the answer to some other
+    # sign-in started in the same browser is not taken for it. get_id carries
+    # the session token, so a password change voids the attempt.
+    state = parse_qs(urlparse(response.location).query).get('state')
+    if state:
+        session['oidc_link'] = {'user': current_user.get_id(), 'state': state[0]}
+    return response
+
+
+@bp.route('/oidc/unlink', methods=['POST'])
+@login_required
+def oidc_unlink():
+    if not oidc.is_enabled():
+        abort(404)
+    current_user.oidc_sub = None
+    db.session.commit()
+    flash(_('Disconnected from %(provider)s.', provider=oidc.provider_name()), 'success')
+    return redirect(url_for('auth.settings') + '#account')
+
+
+def _to_provider(on_failure):
+    try:
+        return oidc.get_client().authorize_redirect(oidc.redirect_uri())
+    except Exception:
+        current_app.logger.exception('OIDC: could not start sign-in')
+        flash(_('Single sign-on is not available right now.'), 'error')
+        return redirect(on_failure)
+
+
+@bp.route('/oidc/callback')
+def oidc_callback():
+    if not oidc.is_enabled():
+        abort(404)
+    next_page = session.pop('oidc_next', None)
+    pending = session.get('oidc_link')
+    if pending and pending.get('state') == request.args.get('state'):
+        session.pop('oidc_link')
+    else:
+        pending = None
+    # Connecting from Settings only counts for the person who started it.
+    linking = (pending is not None and current_user.is_authenticated
+               and current_user.get_id() == pending['user'])
+    back = url_for('auth.settings') + '#account' if linking else url_for('auth.login')
+    try:
+        if pending is not None and not linking:
+            raise ValueError('the session changed while connecting')
+        client = oidc.get_client()
+        token = client.authorize_access_token()
+        claims = oidc.read_claims(client, token)
+        if linking:
+            oidc.link_user(current_user, claims)
+            flash(_('Connected to %(provider)s.', provider=oidc.provider_name()), 'success')
+            return redirect(back)
+        user = oidc.resolve_user(claims)
+    except oidc.OidcError as exc:
+        current_app.logger.warning('OIDC sign-in refused: %s', exc)
+        flash(str(exc), 'error')
+        return redirect(back)
+    except Exception:
+        # Bad state or nonce, an expired code, an unreachable provider.
+        current_app.logger.warning('OIDC sign-in failed', exc_info=True)
+        flash(_('Single sign-on failed. Please try again.'), 'error')
+        return redirect(back)
+
+    login_user(user)
+    safe_redirect = get_safe_redirect_url(next_page, default=None)
+    return redirect(safe_redirect or get_start_page_url(user))
+
+
 def _login_page_context():
     registration_enabled = AppSettings.get('registration_enabled', 'true') == 'true'
     smtp_configured = bool(
@@ -65,7 +160,29 @@ def _login_page_context():
         AppSettings.get('smtp_host') and
         AppSettings.get('smtp_username')
     )
-    return {'registration_enabled': registration_enabled, 'smtp_configured': smtp_configured}
+    return {
+        'registration_enabled': registration_enabled,
+        'smtp_configured': smtp_configured,
+        'oidc_enabled': oidc.is_enabled(),
+        'oidc_provider_name': oidc.provider_name(),
+    }
+
+
+def _reset_link(token):
+    """The link emailed for a password reset.
+
+    With APP_URL set, the host comes from the operator, not from the request:
+    the Host header is whatever the sender typed, so a link built from it can
+    point at a site the sender controls and hand them the token. Without
+    APP_URL the host still comes from the request, as before.
+    """
+    base = (current_app.config.get('APP_URL') or '').strip().rstrip('/')
+    if base:
+        if base.startswith(('http://', 'https://')):
+            return base + url_for('auth.reset_password', token=token)
+        current_app.logger.warning(
+            'APP_URL must start with http:// or https://; ignoring it for password reset links')
+    return url_for('auth.reset_password', token=token, _external=True)
 
 
 @bp.route('/forgot-password', methods=['GET', 'POST'])
@@ -91,7 +208,7 @@ def forgot_password():
             token = user.generate_reset_token()
             db.session.commit()
 
-            reset_url = url_for('auth.reset_password', token=token, _external=True)
+            reset_url = _reset_link(token)
             branding = AppSettings.get_all_branding()
             app_name = branding.get('app_name', 'OdoDash')
 
@@ -340,6 +457,17 @@ def settings():
             'retailer_count': len(UKFuelPriceService.get_feeds()),
         }
 
+    # Get Chile CNE fuel price settings for admins. The password is never
+    # sent back to the page, only whether one is saved.
+    cne_fuel_settings = {}
+    if current_user.is_admin:
+        from app.services.cne_fuel_prices import SETTING_EMAIL, SETTING_PASSWORD, CNEFuelPriceService
+        cne_fuel_settings = {
+            'enabled': CNEFuelPriceService.is_enabled(),
+            'email': AppSettings.get(SETTING_EMAIL, ''),
+            'has_password': bool(AppSettings.get(SETTING_PASSWORD)),
+        }
+
     # Get registration setting
     registration_enabled = AppSettings.get('registration_enabled', 'true') == 'true'
 
@@ -359,7 +487,14 @@ def settings():
     }
 
     return render_template('auth/settings.html',
+                           oidc_enabled=oidc.is_enabled(),
+                           oidc_provider_name=oidc.provider_name(),
                            users=User.query.all() if current_user.is_admin else [],
+                           backups=scheduled_backup.list_backups(current_user),
+                           backup_frequency=scheduled_backup.get_frequency(),
+                           backup_keep=scheduled_backup.get_keep(),
+                           backup_max_keep=scheduled_backup.MAX_KEEP,
+                           backup_has_data=scheduled_backup.has_own_data(current_user),
                            telegram=telegram,
                            branding=branding,
                            smtp_settings=smtp_settings,
@@ -368,6 +503,7 @@ def settings():
                            dvla_settings=dvla_settings,
                            tessie_settings=tessie_settings,
                            uk_fuel_settings=uk_fuel_settings,
+                           cne_fuel_settings=cne_fuel_settings,
                            app_version=DISPLAY_VERSION,
                            release_channel=RELEASE_CHANNEL,
                            github_repo=GITHUB_REPO,
@@ -404,6 +540,11 @@ def notifications():
     elif request.form.get('ntfy_token', '').strip():
         current_user.ntfy_token = request.form.get('ntfy_token').strip()
     current_user.pushover_user_key = request.form.get('pushover_user_key') or None
+    current_user.gotify_url = request.form.get('gotify_url', '').strip() or None
+    if request.form.get('clear_gotify_token') == 'on':
+        current_user.gotify_token = None
+    elif request.form.get('gotify_token', '').strip():
+        current_user.gotify_token = request.form.get('gotify_token').strip()
     db.session.commit()
     flash(_('Notification preferences updated'), 'success')
     return redirect(url_for('auth.settings') + '#notifications')
@@ -416,19 +557,9 @@ def menu_preferences():
     current_user.start_page = request.form.get('start_page', 'dashboard')
     default_vehicle_id = request.form.get('default_vehicle_id')
     current_user.default_vehicle_id = int(default_vehicle_id) if default_vehicle_id else None
-    current_user.show_menu_vehicles = request.form.get('show_menu_vehicles') == 'on'
-    current_user.show_menu_fuel = request.form.get('show_menu_fuel') == 'on'
-    current_user.show_menu_expenses = request.form.get('show_menu_expenses') == 'on'
-    current_user.show_menu_reminders = request.form.get('show_menu_reminders') == 'on'
-    current_user.show_menu_maintenance = request.form.get('show_menu_maintenance') == 'on'
-    current_user.show_menu_recurring = request.form.get('show_menu_recurring') == 'on'
-    current_user.show_menu_documents = request.form.get('show_menu_documents') == 'on'
-    current_user.show_menu_stations = request.form.get('show_menu_stations') == 'on'
-    current_user.show_menu_trips = request.form.get('show_menu_trips') == 'on'
-    current_user.show_menu_charging = request.form.get('show_menu_charging') == 'on'
-    current_user.show_menu_notes = request.form.get('show_menu_notes') == 'on'
-    current_user.show_menu_allowance = request.form.get('show_menu_allowance') == 'on'
-    current_user.show_menu_tires = request.form.get('show_menu_tires') == 'on'
+    for key in MENU_FEATURE_KEYS:
+        field = f'show_menu_{key}'
+        setattr(current_user, field, request.form.get(field) == 'on')
     current_user.show_quick_entry = request.form.get('show_quick_entry') == 'on'
     db.session.commit()
     flash(_('Menu preferences updated'), 'success')
@@ -524,6 +655,29 @@ def uk_fuel_settings():
 
     flash(_('UK fuel price settings updated'), 'success')
     return redirect(url_for('auth.settings') + '#services-uk-fuel')
+
+
+@bp.route('/cne-fuel-settings', methods=['POST'])
+@login_required
+@admin_required
+def cne_fuel_settings():
+    """Update Chile CNE fuel price settings (admin only)"""
+    from app.services.cne_fuel_prices import (
+        SETTING_EMAIL, SETTING_ENABLED, SETTING_LAST_RUN, SETTING_PASSWORD,
+    )
+
+    enabled = request.form.get('cne_fuel_prices_enabled') == 'on'
+    AppSettings.set(SETTING_ENABLED, 'true' if enabled else 'false')
+    AppSettings.set(SETTING_EMAIL, request.form.get('cne_api_email', '').strip())
+    # A blank password keeps the saved one, since the page never shows it.
+    password = request.form.get('cne_api_password', '')
+    if password:
+        AppSettings.set(SETTING_PASSWORD, password)
+    # New settings deserve a fresh try, not the back-off from a failed login.
+    AppSettings.set(SETTING_LAST_RUN, '')
+
+    flash(_('CNE fuel price settings updated'), 'success')
+    return redirect(url_for('auth.settings') + '#services-cne-fuel')
 
 
 @bp.route('/tessie-settings', methods=['POST'])
@@ -637,9 +791,18 @@ def toggle_admin(user_id):
 def delete_user(user_id):
     user = db.get_or_404(User, user_id)
     if user.id != current_user.id:
-        db.session.delete(user)
-        db.session.commit()
-        flash(_('User %(username)s deleted') % {'username': user.username}, 'success')
+        remaining = account_deletion.remaining_records(user)
+        if remaining:
+            records = ', '.join(f'{label} ({count})' for label, count in remaining)
+            flash(_('%(username)s was not deleted, because the account still has records: '
+                    '%(records)s. Remove them first.')
+                  % {'username': user.username, 'records': records}, 'error')
+        else:
+            backups = scheduled_backup.user_folder(user)
+            db.session.delete(user)
+            db.session.commit()
+            scheduled_backup.remove_all_backups(backups)
+            flash(_('User %(username)s deleted') % {'username': user.username}, 'success')
 
     return redirect(url_for('auth.settings') + '#users')
 
@@ -652,6 +815,24 @@ def edit_user(user_id):
     user = db.get_or_404(User, user_id)
 
     if request.method == 'POST':
+        # A form that does not send the field leaves the username alone, so
+        # older clients and scripts that only set an email keep working.
+        new_username = request.form.get('username')
+        if new_username is not None:
+            new_username = new_username.strip()
+            if not new_username or len(new_username) > User.username.type.length:
+                flash(_('Username is required, up to 64 characters'), 'error')
+                return render_template('auth/edit_user.html', user=user, roles=USER_ROLES,
+                                       role_descriptions=USER_ROLE_DESCRIPTIONS)
+            # Compare ignoring case, so "Admin" cannot sit next to "admin".
+            taken = User.query.filter(func.lower(User.username) == new_username.lower(),
+                                      User.id != user.id).first()
+            if taken:
+                flash(_('Username already exists'), 'error')
+                return render_template('auth/edit_user.html', user=user, roles=USER_ROLES,
+                                       role_descriptions=USER_ROLE_DESCRIPTIONS)
+            user.username = new_username
+
         new_email = request.form.get('email', '').strip()
         if new_email and new_email != user.email:
             existing = User.query.filter(User.email == new_email, User.id != user.id).first()
@@ -784,5 +965,6 @@ def check_updates():
             })
         else:
             return jsonify({'success': False, 'error': 'Could not fetch release info'})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)})
+    except Exception:
+        current_app.logger.warning('Update check failed', exc_info=True)
+        return jsonify({'success': False, 'error': 'Could not fetch release info'})
