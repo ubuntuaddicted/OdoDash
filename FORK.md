@@ -14,7 +14,7 @@ log trips by itself for business mileage records. Everything else is upstream.
 | Maintenance | Schedules with "auto remind" send a notification (email, ntfy, Pushover, Telegram or webhook) when the due date is within the lead time, or the due reading is within the distance usually driven in that time (minimum 250). Once per due point. A last-performed reading of 0 now counts. | `app/services/maintenance_notifier.py`, `app/models.py` (`MaintenanceSchedule.last_notified_key`, `calculate_next_due`), `app/__init__.py` (scheduler hook) |
 | Database | Migration `e1a2b3c4d5f6` adds `maintenance_schedules.last_notified_key` | `migrations/versions/e1a2b3c4d5f6_fork_maintenance_notified_key.py` |
 | Tests | Guard the fork's features | `tests/test_fork_*.py` |
-| Upstream sync | Weekly PR that merges upstream and reports test results | `.github/workflows/upstream-sync.yml` |
+| Upstream sync | Weekly PR that merges upstream, tested by CI | `.github/workflows/upstream-sync.yml` |
 
 Fork code is marked with `[fork]` comments, so `git grep "\[fork\]"` lists it.
 
@@ -50,12 +50,29 @@ Send `null` to clear a field. Times may be `HH:MM` or `HH:MM:SS`.
 tab). It never touches `dev` directly. Each run:
 
 1. Merges the newest upstream `ododash-release` into a new `sync/upstream-<sha>` branch.
-2. Runs the full test suite (upstream's tests plus the fork's) on the merged code.
-3. Opens a PR into `dev` that shows the test results, flags whether the fork's
-   own tests passed, and lists any files that both upstream and the fork changed.
-   If tests fail or there are merge conflicts, the PR is opened as a draft.
+2. Opens a PR into `dev` that lists any files both upstream and the fork
+   changed. If there are merge conflicts, the PR is opened as a draft.
+3. CI then runs the full test suite (upstream's tests plus the fork's) as a
+   check on that PR.
 
 Merge it once you've reviewed it, or leave it open.
+
+Use "Create a merge commit", not squash: squashing loses the record that
+upstream's commits are already in, and the next sync conflicts again.
+
+### Setting up the sync token
+
+GitHub does not let a workflow's built-in token push changes to workflow files,
+so a sync would fail whenever upstream edits one. The sync uses its own token:
+
+1. Settings > Environments: create `upstream-sync`, and under "Deployment
+   branches and tags" allow only `ododash-release`. Workflow files that upstream
+   sends on a sync branch then cannot read the token.
+2. Create a fine-grained personal access token limited to this repository, with
+   read and write on Contents, Pull requests and Workflows.
+3. Add it to that environment (not as a repository secret) as `SYNC_TOKEN`.
+
+When the token expires, create a new one and update the secret.
 
 ### If upstream adds a migration
 

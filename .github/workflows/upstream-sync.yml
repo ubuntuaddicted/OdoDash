@@ -2,27 +2,35 @@ name: Upstream sync
 
 # [fork] Brings upstream OdoDash (moshiur-hridoy/OdoDash) into this fork without
 # ever merging it straight into dev. Each run merges the newest upstream
-# release into a fresh sync/upstream-* branch, runs the whole test suite
-# (upstream's tests and the fork's own tests/test_fork_*.py), and opens a pull
-# request into dev that says whether the tests passed and which of the fork's
-# changed files upstream also touched. Nothing lands until the PR is merged by
-# hand.
+# release into a fresh sync/upstream-* branch and opens a pull request into dev
+# that lists which of the fork's changed files upstream also touched. Nothing
+# lands until the PR is merged by hand.
 #
-# A pull request opened with GITHUB_TOKEN does not start other workflows, so
-# ci.yml will not run on it by itself; that is why this job runs the tests and
-# writes the result into the PR. Run CI from the Actions tab to re-check.
+# It signs in with SYNC_TOKEN, a fine-grained personal access token, because the
+# built-in GITHUB_TOKEN may not push changes to .github/workflows. A PR opened
+# with SYNC_TOKEN also starts ci.yml, so the tests (upstream's and the fork's
+# own tests/test_fork_*.py) run there as normal checks.
 #
-# Scheduled runs only fire from the default branch (ododash-release), so the
-# weekly run starts once this file has been released there.
+# Keeping the token safe:
+# - It is a secret of the upstream-sync environment, which only allows the
+#   ododash-release branch. A workflow file that arrives from upstream on a sync
+#   branch cannot read it.
+# - This job never runs upstream's code. Do not add steps here that install or
+#   test the merged code.
+#
+# Scheduled runs use the copy of this file on the default branch
+# (ododash-release). Start manual runs from that branch too; the environment
+# refuses any other. Setup is described in FORK.md.
 
 on:
   schedule:
     - cron: '17 13 * * 1'   # Mondays 13:17 UTC (7:17 AM Central)
   workflow_dispatch:
 
+# The built-in token only reads; every write uses SYNC_TOKEN.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: upstream-sync
@@ -36,16 +44,29 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    environment: upstream-sync
     steps:
+      - name: Check that SYNC_TOKEN is set
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::SYNC_TOKEN is missing from the upstream-sync environment. See 'Setting up the sync token' in FORK.md."
+            exit 1
+          fi
+
       - name: Checkout dev
         uses: actions/checkout@v7
         with:
           ref: ${{ env.TARGET_BRANCH }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch upstream
         id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git remote add upstream "$UPSTREAM_REPO"
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
@@ -59,6 +80,11 @@ jobs:
           fi
           BRANCH="sync/upstream-${UPSTREAM_SHA:0:7}"
           if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            PRS=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state all --json number --jq length)
+            if [ "$PRS" = "0" ]; then
+              echo "::error::Branch $BRANCH exists but has no pull request, so an earlier run stopped halfway. Delete the branch and run this again."
+              exit 1
+            fi
             echo "A sync PR for upstream ${UPSTREAM_SHA:0:7} already exists"
             echo "needed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -79,6 +105,8 @@ jobs:
       - name: Merge upstream into a sync branch
         if: steps.fetch.outputs.needed == 'true'
         id: merge
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -92,33 +120,13 @@ jobs:
             git reset --hard "upstream/$UPSTREAM_BRANCH"
             echo "conflicts=true" >> "$GITHUB_OUTPUT"
           fi
+          gh auth setup-git
           git push origin "${{ steps.fetch.outputs.branch }}"
-
-      - name: Set up Python
-        if: steps.fetch.outputs.needed == 'true' && steps.merge.outputs.conflicts == 'false'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Run tests on the merged code
-        if: steps.fetch.outputs.needed == 'true' && steps.merge.outputs.conflicts == 'false'
-        id: tests
-        run: |
-          pip install -r requirements.txt
-          set +e
-          python -m pytest tests/ -q --tb=short -p no:cacheprovider > pytest.log 2>&1
-          STATUS=$?
-          set -e
-          tail -n 40 pytest.log > pytest_tail.txt
-          python -m pytest tests/test_fork_*.py -q -p no:cacheprovider > fork.log 2>&1 && FORK=pass || FORK=fail
-          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-          echo "fork=$FORK" >> "$GITHUB_OUTPUT"
 
       - name: Open pull request
         if: steps.fetch.outputs.needed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           {
             echo "Automated merge of upstream OdoDash \`${{ steps.fetch.outputs.short }}\` ($UPSTREAM_BRANCH) into \`$TARGET_BRANCH\`."
@@ -127,18 +135,9 @@ jobs:
               echo "## ⚠️ Merge conflicts"
               echo "Upstream could not be merged automatically. This branch holds upstream as-is; resolve the conflicts in these files before merging:"
               echo; sed 's/^/- `/; s/$/`/' conflicts.txt
+              echo; echo "The tests start once the conflicts are resolved."
             else
-              if [ "${{ steps.tests.outputs.status }}" = "0" ]; then
-                echo "## ✅ All tests passed on the merged code"
-              else
-                echo "## ❌ Tests failed on the merged code"
-              fi
-              if [ "${{ steps.tests.outputs.fork }}" = "pass" ]; then
-                echo "Fork feature tests (\`tests/test_fork_*.py\`): **passed**"
-              else
-                echo "Fork feature tests (\`tests/test_fork_*.py\`): **FAILED**. An upstream change broke a fork feature."
-              fi
-              echo; echo "<details><summary>Test output (last 40 lines)</summary>"; echo; echo '```'; cat pytest_tail.txt; echo '```'; echo "</details>"
+              echo "Upstream merged cleanly. Wait for the checks on this PR: the **test** check runs upstream's tests and the fork's own (\`tests/test_fork_*.py\`)."
             fi
             echo
             if [ -s overlap.txt ]; then
@@ -152,7 +151,7 @@ jobs:
           } > body.md
           TITLE="chore: sync upstream OdoDash ${{ steps.fetch.outputs.short }}"
           DRAFT=()
-          if [ "${{ steps.merge.outputs.conflicts }}" = "true" ] || [ "${{ steps.tests.outputs.status }}" != "0" ]; then
+          if [ "${{ steps.merge.outputs.conflicts }}" = "true" ]; then
             DRAFT=(--draft)
           fi
           gh pr create --repo "$GITHUB_REPOSITORY" --base "$TARGET_BRANCH" --head "${{ steps.fetch.outputs.branch }}" \
