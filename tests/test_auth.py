@@ -23,6 +23,19 @@ class TestLoginRoute:
         })
         assert response.status_code == 302
 
+    @pytest.mark.parametrize(('target', 'location'), [
+        ('/fuel/?tab=history', '/fuel/?tab=history'),
+        ('/broken\\path', '/dashboard'),
+        ('http://[invalid', '/dashboard'),
+    ])
+    def test_login_validates_return_address(self, client, test_user, target, location):
+        response = client.post('/auth/login', query_string={'next': target}, data={
+            'username': 'testuser',
+            'password': 'TestPass123!',
+        })
+        assert response.status_code == 302
+        assert response.headers['Location'] == location
+
     def test_invalid_password_shows_error(self, client, test_user):
         response = client.post('/auth/login', data={
             'username': 'testuser',
@@ -381,7 +394,9 @@ class TestBrandingRoute:
     def test_default_favicon_without_logo(self, auth_client):
         resp = auth_client.get('/auth/login', follow_redirects=True)
         assert b'rel="icon"' in resp.data
-        assert b'icons/icon.svg' in resp.data
+        assert b'icons/favicon.svg' in resp.data
+        # Touch icon is the PNG drawn in the branding colour (iOS ignores SVG).
+        assert b'rel="apple-touch-icon" sizes="180x180" href="/app-icon-180.png?v=0284c7"' in resp.data
 
     def test_post_branding_non_admin_forbidden(self, auth_client):
         response = auth_client.post('/auth/branding', data={
